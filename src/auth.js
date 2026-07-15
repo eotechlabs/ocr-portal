@@ -5,6 +5,7 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const pool = require('./db');
 const config = require('./config');
+const { getVersions } = require('./services/versionInfo');
 
 const COOKIE = config.session.cookieName;
 
@@ -96,6 +97,14 @@ router.post('/logout', async (req, res, next) => {
 router.get('/me', (req, res) => {
   if (!req.user) return res.status(401).json({ error: 'Not authenticated' });
   res.json(req.user);
+});
+
+router.get('/version', requireAuth, async (req, res, next) => {
+  try {
+    res.json(await getVersions());
+  } catch (err) {
+    next(err);
+  }
 });
 
 module.exports = { router, loadSession, requireAuth, requireAdmin, requireNonViewer };

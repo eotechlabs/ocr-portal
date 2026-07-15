@@ -18,7 +18,7 @@ async function api(path, options = {}) {
   return data;
 }
 
-const state = { user: null, pollTimer: null };
+const state = { user: null, pollTimer: null, versions: null };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) =>
@@ -52,6 +52,10 @@ function navigate(hash) {
 
 /* ===== Layout ===== */
 
+function versionLine(label, value) {
+  return `<div><span class="version-label">${esc(label)}</span> ${esc(value ?? 'N/A')}</div>`;
+}
+
 function layout(active, content) {
   const isAdmin = state.user?.role === 'admin';
   const isViewer = state.user?.role === 'viewer';
@@ -70,6 +74,10 @@ function layout(active, content) {
           <span class="muted">role: ${esc(state.user?.role || '')}</span>
           <button class="secondary" id="logout-btn">Sign out</button>
         </div>
+        <div class="version-box">
+          ${versionLine('ocr-portal', state.versions?.portal)}
+          ${versionLine('open-code-review', state.versions?.ocr)}
+        </div>
       </nav>
       <main class="content">${content}</main>
     </div>`;
@@ -79,8 +87,18 @@ function bindLogout() {
   document.getElementById('logout-btn')?.addEventListener('click', async () => {
     await api('/auth/logout', { method: 'POST' });
     state.user = null;
+    state.versions = null;
     navigate('#/login');
   });
+}
+
+async function loadVersions() {
+  if (!state.user || state.versions) return;
+  try {
+    state.versions = await api('/auth/version');
+  } catch {
+    state.versions = { portal: null, ocr: null };
+  }
 }
 
 /* ===== Pages ===== */
@@ -933,6 +951,9 @@ async function render() {
     renderLogin();
     return;
   }
+
+  await loadVersions();
+
   if (hash === '#/login') {
     navigate('#/');
     return;

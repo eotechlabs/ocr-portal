@@ -451,6 +451,20 @@ single shared formatter:
 
 text 11/06/2026, 17:19:21
 
+## Sidebar
+
+All authenticated pages share a left sidebar with navigation links and a
+user box pinned to the bottom (email, role, sign-out button).
+
+Below the user box, display installed versions in muted small text:
+
+- **ocr-portal** — application version from `package.json` (`version` field)
+- **open-code-review** — installed version of the global
+  `@alibaba-group/open-code-review` package (read at runtime from the OCR
+  CLI, e.g. `ocr --version`)
+
+Both versions must be visible on every authenticated page.
+
 ## Login
 
 Email/password authentication.
