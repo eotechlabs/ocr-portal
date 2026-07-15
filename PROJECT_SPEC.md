@@ -466,6 +466,9 @@ text 11/06/2026, 17:19:21
 All authenticated pages share a left sidebar with navigation links and a
 user box pinned to the bottom (email, role, sign-out button).
 
+The sidebar must always span the full viewport height (100%). Only the
+main page content area scrolls; the sidebar itself must not scroll.
+
 Below the user box, display installed versions in muted small text:
 
 - **ocr-portal** — application version from `package.json` (`version` field)

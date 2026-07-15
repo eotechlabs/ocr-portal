@@ -343,18 +343,18 @@ async function renderNewReview() {
        <div id="repo-combo"></div>
 
        <div class="mode-toggle">
-         <button type="button" id="mode-branches" class="active">Branch comparison</button>
-         <button type="button" id="mode-pr">Pull / Merge Request</button>
+         <button type="button" id="mode-pr" class="active">Pull / Merge Request</button>
+         <button type="button" id="mode-branches">Branch comparison</button>
        </div>
 
-       <div id="branches-form">
+       <div id="branches-form" style="display:none">
          <label>Base branch</label>
          <div id="base-combo"></div>
          <label>Feature branch</label>
          <div id="feature-combo"></div>
        </div>
 
-       <div id="pr-form" style="display:none">
+       <div id="pr-form">
          <label>Pull / Merge Request</label>
          <div id="pr-combo"></div>
        </div>
@@ -379,7 +379,7 @@ async function renderNewReview() {
   );
   bindLogout();
 
-  let mode = 'branches';
+  let mode = 'pr';
   let repo = null;
   const launchBtn = document.getElementById('launch-btn');
   const errEl = document.getElementById('new-error');
