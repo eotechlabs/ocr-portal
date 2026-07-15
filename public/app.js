@@ -79,7 +79,7 @@ function layout(active, content) {
           ${versionLine('open-code-review', state.versions?.ocr)}
         </div>
       </nav>
-      <main class="content">${content}</main>
+      <main class="content"><div class="content-inner">${content}</div></main>
     </div>`;
 }
 
