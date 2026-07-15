@@ -18,7 +18,7 @@ async function api(path, options = {}) {
   return data;
 }
 
-const state = { user: null, pollTimer: null, versions: null };
+const state = { user: null, pollTimer: null, versions: null, dashboardPage: 1 };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) =>
@@ -138,16 +138,18 @@ function renderLogin() {
   });
 }
 
-async function renderDashboard() {
+async function renderDashboard(page = state.dashboardPage || 1) {
   const app = document.getElementById('app');
   app.innerHTML = layout('dashboard', '<h1>Dashboard</h1><div class="muted">Loading…</div>');
   bindLogout();
 
-  const jobs = await api('/reviews');
-  const count = (s) => jobs.filter((j) => j.status === s).length;
+  state.dashboardPage = page;
+  const data = await api(`/reviews?page=${page}`);
+  const jobs = data.items || [];
+  const stats = data.stats || {};
+  const totalPages = Math.max(1, Math.ceil((data.total || 0) / (data.limit || 1)));
 
   const rows = jobs
-    .slice(0, 30)
     .map(
       (j) => `
       <tr class="clickable" data-id="${j.id}">
@@ -167,23 +169,33 @@ async function renderDashboard() {
     )
     .join('');
 
+  const pagination =
+    data.total > 0
+      ? `<div class="pagination">
+           <button class="secondary" id="page-prev" ${data.page <= 1 ? 'disabled' : ''}>Previous</button>
+           <span class="page-info">Page ${data.page} of ${totalPages}</span>
+           <button class="secondary" id="page-next" ${data.page >= totalPages ? 'disabled' : ''}>Next</button>
+         </div>`
+      : '';
+
   app.innerHTML = layout(
     'dashboard',
     `<h1>Dashboard</h1>
      <div class="stats">
-       <div class="stat"><div class="num">${jobs.length}</div><div class="label">Total</div></div>
-       <div class="stat"><div class="num">${count('running') + count('pending')}</div><div class="label">Active</div></div>
-       <div class="stat"><div class="num">${count('completed')}</div><div class="label">Completed</div></div>
-       <div class="stat"><div class="num">${count('failed')}</div><div class="label">Failed</div></div>
+       <div class="stat"><div class="num">${stats.total ?? 0}</div><div class="label">Total</div></div>
+       <div class="stat"><div class="num">${stats.active ?? 0}</div><div class="label">Active</div></div>
+       <div class="stat"><div class="num">${stats.completed ?? 0}</div><div class="label">Completed</div></div>
+       <div class="stat"><div class="num">${stats.failed ?? 0}</div><div class="label">Failed</div></div>
      </div>
      <div class="panel">
-       <h2 style="margin-top:0">Recent reviews</h2>
+       <h2 style="margin-top:0">Reviews</h2>
        ${
-         jobs.length
+         data.total
            ? `<table>
                 <thead><tr><th>ID</th><th>Repository</th><th>Diff</th><th>Status</th><th>User</th><th>Created</th><th>Duration</th><th>Tokens</th></tr></thead>
                 <tbody>${rows}</tbody>
-              </table>`
+              </table>
+              ${pagination}`
            : '<div class="empty">No reviews yet. Create your first one!</div>'
        }
      </div>`
@@ -192,6 +204,8 @@ async function renderDashboard() {
   app.querySelectorAll('tr.clickable').forEach((tr) =>
     tr.addEventListener('click', () => navigate(`#/review/${tr.dataset.id}`))
   );
+  document.getElementById('page-prev')?.addEventListener('click', () => renderDashboard(data.page - 1));
+  document.getElementById('page-next')?.addEventListener('click', () => renderDashboard(data.page + 1));
 }
 
 /**

@@ -438,6 +438,16 @@ http GET /api/repositories?search=backend GET /api/repositories/:id/branches?sea
 
 http POST /api/reviews GET /api/reviews GET /api/reviews/:id POST /api/reviews/:id/cancel
 
+`GET /api/reviews` supports server-side pagination via optional query
+parameters:
+
+- `page` — 1-based page number (default: `1`)
+- `limit` — page size (default: `20`)
+
+The response must include both the current page of reviews and pagination
+metadata (`total`, `page`, `limit`) so the UI can render page controls
+without loading every review at once.
+
 ## Administration (admin only)
 
 http GET /api/admin/users POST /api/admin/users PATCH /api/admin/users/:id DELETE /api/admin/users/:id GET /api/admin/repositories GET /api/admin/settings
@@ -476,8 +486,12 @@ and who started each of them.
 
 Displays:
 
-- recent reviews (including total token usage per review)
-- review statistics
+- review statistics (counts across all reviews, not only the current page)
+- paginated reviews list (including total token usage per review)
+
+The reviews table must not load every review at once. Use server-side
+pagination with page controls (previous / next and current page indicator).
+Default page size: 20 reviews.
 
 ## New Review
 

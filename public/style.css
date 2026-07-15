@@ -108,6 +108,15 @@ th { color: var(--text-dim); font-size: 12px; text-transform: uppercase; letter-
 tr.clickable { cursor: pointer; }
 tr.clickable:hover { background: var(--bg-hover); }
 
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 16px;
+}
+.pagination .page-info { color: var(--text-dim); font-size: 13px; }
+
 /* Status badges */
 .badge {
   display: inline-block;

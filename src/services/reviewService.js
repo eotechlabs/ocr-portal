@@ -1,6 +1,21 @@
 'use strict';
 
 const pool = require('../db');
+const { REVIEWS_PAGE_SIZE } = require('../constants');
+
+const JOB_LIST_SELECT = `
+  SELECT j.id, j.mode, j.base_branch, j.feature_branch, j.pr_number, j.pr_title,
+         j.status, j.created_at, j.started_at, j.finished_at, j.duration_seconds,
+         r.name AS repository_name, u.email AS user_email,
+         res.total_tokens
+    FROM review_jobs j
+    JOIN repositories r ON r.id = j.repository_id
+    JOIN users u ON u.id = j.user_id
+    LEFT JOIN LATERAL (
+      SELECT total_tokens FROM review_results
+       WHERE review_job_id = j.id
+       ORDER BY id DESC LIMIT 1
+    ) res ON true`;
 
 async function appendLog(jobId, message) {
   const line = `[${new Date().toISOString()}] ${message}\n`;
@@ -47,25 +62,33 @@ async function getJob(id) {
 }
 
 // Reviews are visible to every authenticated user
-async function listJobs({ limit = 100 } = {}) {
+async function listJobs({ page = 1, limit = REVIEWS_PAGE_SIZE } = {}) {
+  const safeLimit = Math.min(Math.max(1, Number(limit) || REVIEWS_PAGE_SIZE), 100);
+  const { rows: countRows } = await pool.query('SELECT COUNT(*)::int AS total FROM review_jobs');
+  const total = countRows[0].total;
+  const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+  const safePage = Math.min(Math.max(1, Number(page) || 1), totalPages);
+  const offset = (safePage - 1) * safeLimit;
+
   const { rows } = await pool.query(
-    `SELECT j.id, j.mode, j.base_branch, j.feature_branch, j.pr_number, j.pr_title,
-            j.status, j.created_at, j.started_at, j.finished_at, j.duration_seconds,
-            r.name AS repository_name, u.email AS user_email,
-            res.total_tokens
-       FROM review_jobs j
-       JOIN repositories r ON r.id = j.repository_id
-       JOIN users u ON u.id = j.user_id
-       LEFT JOIN LATERAL (
-         SELECT total_tokens FROM review_results
-          WHERE review_job_id = j.id
-          ORDER BY id DESC LIMIT 1
-       ) res ON true
+    `${JOB_LIST_SELECT}
       ORDER BY j.id DESC
-      LIMIT $1`,
-    [limit]
+      LIMIT $1 OFFSET $2`,
+    [safeLimit, offset]
   );
-  return rows;
+
+  return { items: rows, total, page: safePage, limit: safeLimit };
+}
+
+async function getJobStats() {
+  const { rows } = await pool.query(
+    `SELECT COUNT(*)::int AS total,
+            COUNT(*) FILTER (WHERE status IN ('running', 'pending'))::int AS active,
+            COUNT(*) FILTER (WHERE status = 'completed')::int AS completed,
+            COUNT(*) FILTER (WHERE status = 'failed')::int AS failed
+       FROM review_jobs`
+  );
+  return rows[0];
 }
 
 async function getResult(jobId) {
@@ -124,6 +147,7 @@ module.exports = {
   createJob,
   getJob,
   listJobs,
+  getJobStats,
   getResult,
   setStatus,
   saveResult

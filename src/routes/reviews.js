@@ -4,6 +4,7 @@ const express = require('express');
 const { provider } = require('../providers');
 const { requireAuth, requireNonViewer } = require('../auth');
 const reviews = require('../services/reviewService');
+const { REVIEWS_PAGE_SIZE } = require('../constants');
 const { enqueueReview } = require('../queue/queue');
 const ocrRunner = require('../services/ocrRunner');
 const slackNotifier = require('../services/slackNotifier');
@@ -81,7 +82,13 @@ router.post('/', requireNonViewer, async (req, res, next) => {
 
 router.get('/', async (req, res, next) => {
   try {
-    res.json(await reviews.listJobs());
+    const page = parseInt(req.query.page, 10) || 1;
+    const limit = parseInt(req.query.limit, 10) || REVIEWS_PAGE_SIZE;
+    const [list, stats] = await Promise.all([
+      reviews.listJobs({ page, limit }),
+      reviews.getJobStats()
+    ]);
+    res.json({ ...list, stats });
   } catch (err) {
     next(err);
   }
