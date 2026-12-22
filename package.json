@@ -1,6 +1,6 @@
 {
   "name": "ocr-portal",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "AI Review Hub - self-hosted portal for AI code reviews powered by Alibaba Open Code Review",
   "main": "src/server.js",
