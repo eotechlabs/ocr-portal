@@ -93,7 +93,9 @@ class SlackNotifier {
           channel: this.config.channelId,
           text: this.buildMessage(job, extra),
           unfurl_links: false
-        })
+        }),
+        // Notifications run inside the worker and must not block the queue
+        signal: AbortSignal.timeout(10000)
       });
 
       const data = await res.json().catch(() => ({}));

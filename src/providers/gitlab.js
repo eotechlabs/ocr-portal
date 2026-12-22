@@ -1,10 +1,16 @@
 'use strict';
 
+const { badRequest, assertPrNumber } = require('./validate');
+
 /** Case-insensitive substring match across any of the given fields. */
 function matches(search, ...fields) {
   if (!search) return true;
   const q = search.toLowerCase();
   return fields.some((f) => String(f ?? '').toLowerCase().includes(q));
+}
+
+function assertRepoId(repoId) {
+  if (!/^\d+$/.test(String(repoId))) throw badRequest('Invalid repository id');
 }
 
 /**
@@ -47,7 +53,15 @@ class GitLabProvider {
     }));
   }
 
+  /** Canonical id and name as reported by GitLab. */
+  async getRepository(repoId) {
+    assertRepoId(repoId);
+    const project = await this.request(`/projects/${repoId}`);
+    return { id: String(project.id), name: project.path_with_namespace };
+  }
+
   async listBranches(repoId, search) {
+    assertRepoId(repoId);
     const branches = await this.request(
       `/projects/${encodeURIComponent(repoId)}/repository/branches?per_page=100` +
         (search ? `&search=${encodeURIComponent(search)}` : '')
@@ -58,6 +72,7 @@ class GitLabProvider {
   // GitLab's MR `search` only covers title/description, so filter locally
   // to also match iid and branch names.
   async listPullRequests(repoId, search) {
+    assertRepoId(repoId);
     const mrs = await this.request(
       `/projects/${encodeURIComponent(repoId)}/merge_requests?state=opened&per_page=100`
     );
@@ -73,6 +88,8 @@ class GitLabProvider {
   }
 
   async getPullRequest(repoId, number) {
+    assertRepoId(repoId);
+    assertPrNumber(number);
     const mr = await this.request(
       `/projects/${encodeURIComponent(repoId)}/merge_requests/${number}`
     );
@@ -84,12 +101,13 @@ class GitLabProvider {
     };
   }
 
-  /** Token is embedded only in the in-memory clone URL, never logged. */
-  authenticatedCloneUrl(repoName) {
-    const url = new URL(`${this.host}/${repoName}.git`);
-    url.username = 'oauth2';
-    url.password = this.token;
-    return url.toString();
+  cloneUrl(repoName) {
+    return `${this.host}/${repoName}.git`;
+  }
+
+  /** Credentials for git over HTTP; kept out of the clone URL so git never stores them. */
+  gitCredentials() {
+    return { username: 'oauth2', password: this.token };
   }
 }
 

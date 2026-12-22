@@ -1,10 +1,12 @@
 'use strict';
 
 const { Worker } = require('bullmq');
+const config = require('../config');
 const { QUEUE_NAME, createConnection } = require('./queue');
 const { provider } = require('../providers');
 const RepoCache = require('../services/repoCache');
 const ocrRunner = require('../services/ocrRunner');
+const activeJobs = require('./activeJobs');
 const reviews = require('../services/reviewService');
 const slackNotifier = require('../services/slackNotifier');
 const { buildSuggestions } = require('../services/suggestionDiff');
@@ -22,34 +24,70 @@ function buildSummary(parsed, exitCode) {
 
 async function processReview(job) {
   const { reviewJobId } = job.data;
+  // Registered before the job is claimed so that no cancellation is missed
+  const signal = activeJobs.register(reviewJobId);
+  try {
+    await runReview(reviewJobId, signal);
+  } finally {
+    activeJobs.unregister(reviewJobId);
+  }
+}
+
+async function runReview(reviewJobId, signal) {
   const reviewJob = await reviews.getJob(reviewJobId);
   if (!reviewJob) {
     console.error(`Review job ${reviewJobId} not found, skipping`);
-    return;
-  }
-  if (reviewJob.status === 'cancelled') {
-    await reviews.appendLog(reviewJobId, 'Job was cancelled before execution, skipping');
     return;
   }
 
   const log = (msg) => reviews.appendLog(reviewJobId, msg).catch(() => {});
   const startedAt = new Date();
 
-  await reviews.setStatus(reviewJobId, 'running', { started_at: startedAt });
+  // "running" is allowed too: BullMQ re-delivers jobs interrupted by a restart
+  const claimed = await reviews.transition(reviewJobId, ['pending', 'running'], 'running', {
+    started_at: startedAt
+  });
+  if (!claimed) {
+    await log('Job was cancelled or finished before execution, skipping');
+    if (signal.aborted) {
+      await slackNotifier.notifyReviewFinished(await reviews.getJob(reviewJobId));
+    }
+    return;
+  }
+
+  /** Store the final status, unless the review was cancelled while it ran. */
+  const finish = async (status, error, message, slackExtra) => {
+    const finishedAt = new Date();
+    const duration = Math.round((finishedAt - startedAt) / 1000);
+    const timing = { finished_at: finishedAt, duration_seconds: duration };
+
+    if (await reviews.transition(reviewJobId, ['running'], status, { ...timing, error })) {
+      await log(message || `Review ${status} in ${duration}s`);
+      await slackNotifier.notifyReviewFinished(await reviews.getJob(reviewJobId), slackExtra);
+      return;
+    }
+    if (!(await reviews.transition(reviewJobId, ['cancelled'], 'cancelled', timing))) return;
+    await log('Review cancelled');
+    await slackNotifier.notifyReviewFinished(await reviews.getJob(reviewJobId));
+  };
+
   await log(
     `Review started by ${reviewJob.user_email} for ${reviewJob.repository_name} ` +
       `(${reviewJob.base_branch} -> ${reviewJob.feature_branch})`
   );
 
   try {
-    const repoDir = await repoCache.ensure(reviewJob.repository_name, log);
-    await repoCache.checkoutBranch(reviewJob.repository_name, reviewJob.feature_branch, log);
+    const repoDir = await repoCache.ensure(reviewJob.repository_name, { log, signal });
+    await repoCache.checkoutBranch(reviewJob.repository_name, reviewJob.feature_branch, {
+      log,
+      signal
+    });
 
-    const { exitCode, stdout, stderr } = await ocrRunner.run({
-      jobId: reviewJobId,
+    const { exitCode, stdout, stderr, timedOut } = await ocrRunner.run({
       cwd: repoDir,
       baseBranch: reviewJob.base_branch,
       featureBranch: reviewJob.feature_branch,
+      signal,
       onLog: log
     });
 
@@ -84,41 +122,13 @@ async function processReview(job) {
       summary
     });
 
-    // Respect a cancellation that happened while OCR was running
-    const current = await reviews.getJob(reviewJobId);
-    const finishedAt = new Date();
-    const duration = Math.round((finishedAt - startedAt) / 1000);
-
-    if (current?.status === 'cancelled') {
-      await reviews.setStatus(reviewJobId, 'cancelled', {
-        finished_at: finishedAt,
-        duration_seconds: duration
-      });
-      await log('Review cancelled');
-      await slackNotifier.notifyReviewFinished(await reviews.getJob(reviewJobId));
-      return;
+    if (timedOut) {
+      throw new Error(`OCR timed out after ${config.timeouts.ocrMs / 60000} min`);
     }
-
-    const status = exitCode === 0 ? 'completed' : 'failed';
-    await reviews.setStatus(reviewJobId, status, {
-      finished_at: finishedAt,
-      duration_seconds: duration,
-      error: exitCode === 0 ? null : `OCR exited with code ${exitCode}`
-    });
-    await log(`Review ${status} in ${duration}s`);
-    await slackNotifier.notifyReviewFinished(await reviews.getJob(reviewJobId), { summary });
+    const error = exitCode === 0 ? null : `OCR exited with code ${exitCode}`;
+    await finish(error ? 'failed' : 'completed', error, null, { summary });
   } catch (err) {
-    const finishedAt = new Date();
-    const duration = Math.round((finishedAt - startedAt) / 1000);
-    await reviews.setStatus(reviewJobId, 'failed', {
-      finished_at: finishedAt,
-      duration_seconds: duration,
-      error: err.message
-    });
-    await log(`Review failed: ${err.message}`);
-    await slackNotifier.notifyReviewFinished(await reviews.getJob(reviewJobId), {
-      error: err.message
-    });
+    await finish('failed', err.message, `Review failed: ${err.message}`, { error: err.message });
   }
 }
 

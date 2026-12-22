@@ -99,15 +99,23 @@ async function getResult(jobId) {
   return rows[0] || null;
 }
 
-async function setStatus(jobId, status, extra = {}) {
+/**
+ * Move a job to a new status only if it is currently in one of `from`.
+ * Returns false when it is not, e.g. it was cancelled in the meantime.
+ */
+async function transition(jobId, from, status, extra = {}) {
   const sets = ['status = $2'];
-  const params = [jobId, status];
-  let i = 3;
+  const params = [jobId, status, from];
+  let i = 4;
   for (const [col, val] of Object.entries(extra)) {
     sets.push(`${col} = $${i++}`);
     params.push(val);
   }
-  await pool.query(`UPDATE review_jobs SET ${sets.join(', ')} WHERE id = $1`, params);
+  const { rowCount } = await pool.query(
+    `UPDATE review_jobs SET ${sets.join(', ')} WHERE id = $1 AND status = ANY($3)`,
+    params
+  );
+  return rowCount > 0;
 }
 
 async function saveResult({
@@ -149,6 +157,6 @@ module.exports = {
   listJobs,
   getJobStats,
   getResult,
-  setStatus,
+  transition,
   saveResult
 };

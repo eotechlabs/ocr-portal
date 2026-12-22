@@ -2,6 +2,7 @@
 
 const { execFile } = require('child_process');
 const { promisify } = require('util');
+const { ocrEnv } = require('./ocrEnv');
 
 const execFileAsync = promisify(execFile);
 
@@ -11,7 +12,7 @@ let ocrVersionPromise = null;
 
 async function readOcrVersion() {
   try {
-    const { stdout } = await execFileAsync('ocr', ['--version'], { timeout: 5000 });
+    const { stdout } = await execFileAsync('ocr', ['--version'], { timeout: 5000, env: ocrEnv() });
     const firstLine = stdout.trim().split('\n')[0] || '';
     const match = firstLine.match(/v[\d.]+/);
     return match ? match[0] : firstLine || null;

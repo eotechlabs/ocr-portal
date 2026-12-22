@@ -104,15 +104,18 @@ async function loadVersions() {
 /* ===== Pages ===== */
 
 function renderLogin() {
+  // The first unauthenticated load renders twice; keep the form the browser may have autofilled
+  if (document.getElementById('login-form')) return;
+
   document.getElementById('app').innerHTML = `
     <div class="login-wrap">
       <div class="login-box panel">
         <h1>AI <span>Review</span> Hub</h1>
-        <form id="login-form">
-          <label>Email</label>
-          <input type="email" id="email" autocomplete="username" required />
-          <label>Password</label>
-          <input type="password" id="password" autocomplete="current-password" required />
+        <form id="login-form" method="post" action="/">
+          <label for="email">Email</label>
+          <input type="email" id="email" name="email" autocomplete="username" required />
+          <label for="password">Password</label>
+          <input type="password" id="password" name="password" autocomplete="current-password" required />
           <button type="submit">Sign in</button>
           <div class="error-msg" id="login-error"></div>
         </form>
@@ -485,7 +488,6 @@ async function renderNewReview() {
     }
     const body = {
       repositoryId: repo.value,
-      repositoryName: repo.data.name,
       mode
     };
 

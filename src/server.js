@@ -13,6 +13,14 @@ const repositoriesRouter = require('./routes/repositories');
 const reviewsRouter = require('./routes/reviews');
 const adminRouter = require('./routes/admin');
 const { startWorker } = require('./queue/worker');
+const { killAll } = require('./services/processRunner');
+
+for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.once(sig, () => {
+    killAll();
+    process.exit(code);
+  });
+}
 
 async function main() {
   for (const dir of [config.reposCacheDir, config.reviewsDir, config.logsDir]) {
@@ -45,7 +53,7 @@ async function main() {
 
   app.use((err, req, res, next) => {
     console.error('Request error:', err.message);
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   });
 
   app.listen(config.port, () => {

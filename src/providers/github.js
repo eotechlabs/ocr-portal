@@ -1,10 +1,18 @@
 'use strict';
 
+const { badRequest, assertPrNumber } = require('./validate');
+
 /** Case-insensitive substring match across any of the given fields. */
 function matches(search, ...fields) {
   if (!search) return true;
   const q = search.toLowerCase();
   return fields.some((f) => String(f ?? '').toLowerCase().includes(q));
+}
+
+function assertRepoId(repoId) {
+  const parts = String(repoId).split('/');
+  const valid = parts.length === 2 && parts.every((p) => /^[\w.-]+$/.test(p) && !/^\.+$/.test(p));
+  if (!valid) throw badRequest('Invalid repository id');
 }
 
 /**
@@ -65,13 +73,22 @@ class GitHubProvider {
       }));
   }
 
+  /** Canonical id and name as reported by GitHub. */
+  async getRepository(repoId) {
+    assertRepoId(repoId);
+    const repo = await this.request(`/repos/${repoId}`);
+    return { id: repo.full_name, name: repo.full_name };
+  }
+
   // GitHub has no native branch search, so paginate and filter server-side.
   async listBranches(repoId, search) {
+    assertRepoId(repoId);
     const branches = await this.requestPaged(`/repos/${repoId}/branches`, search ? 10 : 1);
     return branches.filter((b) => matches(search, b.name)).map((b) => ({ name: b.name }));
   }
 
   async listPullRequests(repoId, search) {
+    assertRepoId(repoId);
     const prs = await this.requestPaged(`/repos/${repoId}/pulls?state=open`, search ? 3 : 1);
     return prs
       .filter((pr) => matches(search, pr.number, pr.title, pr.head.ref, pr.base.ref))
@@ -85,6 +102,8 @@ class GitHubProvider {
   }
 
   async getPullRequest(repoId, number) {
+    assertRepoId(repoId);
+    assertPrNumber(number);
     const pr = await this.request(`/repos/${repoId}/pulls/${number}`);
     return {
       number: pr.number,
@@ -94,12 +113,13 @@ class GitHubProvider {
     };
   }
 
-  /** Token is embedded only in the in-memory clone URL, never logged. */
-  authenticatedCloneUrl(repoName) {
-    const url = new URL(`${this.host}/${repoName}.git`);
-    url.username = 'x-access-token';
-    url.password = this.token;
-    return url.toString();
+  cloneUrl(repoName) {
+    return `${this.host}/${repoName}.git`;
+  }
+
+  /** Credentials for git over HTTP; kept out of the clone URL so git never stores them. */
+  gitCredentials() {
+    return { username: 'x-access-token', password: this.token };
   }
 }
 
