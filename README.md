@@ -37,13 +37,15 @@ cp .env.example .env
 | `GIT_TOKEN` | Personal access token with repo read scope |
 | `OCR_LLM_URL`, `OCR_LLM_TOKEN`, `OCR_LLM_MODEL` | LLM endpoint used by OCR |
 | `OCR_USE_ANTHROPIC`, `OCR_LLM_AUTH_HEADER` | Optional LLM tuning for OCR |
+| `GIT_TIMEOUT_MINUTES`, `OCR_TIMEOUT_MINUTES` | Optional time limits per git command (default 15) and per OCR run (default 60) |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Default admin user (seeded/synced on startup) |
 | `SLACK_ENABLED` | Optional: `true` to send Slack notifications when reviews finish |
 | `SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID` | Slack bot token (`chat:write` scope) and target channel |
 | `SLACK_NOTIFY_ON_SUCCESS`, `SLACK_NOTIFY_ON_FAILURE`, `SLACK_NOTIFY_ON_CANCELLED` | Per-status notification toggles |
 
 Never commit `.env` — it is git-ignored. All Git and LLM tokens live only in
-environment variables and are never stored in the database.
+environment variables and are never stored in the database. The OCR process receives only
+`OCR_*`, `ANTHROPIC_*` and `OTEL_*` variables plus basic system and proxy settings.
 
 3. Build and start:
 

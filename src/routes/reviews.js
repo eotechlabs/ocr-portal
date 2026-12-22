@@ -6,7 +6,7 @@ const { requireAuth, requireNonViewer } = require('../auth');
 const reviews = require('../services/reviewService');
 const { REVIEWS_PAGE_SIZE } = require('../constants');
 const { enqueueReview } = require('../queue/queue');
-const ocrRunner = require('../services/ocrRunner');
+const activeJobs = require('../queue/activeJobs');
 const slackNotifier = require('../services/slackNotifier');
 
 const router = express.Router();
@@ -16,7 +16,6 @@ router.post('/', requireNonViewer, async (req, res, next) => {
   try {
     const {
       repositoryId,
-      repositoryName,
       mode,
       baseBranch,
       featureBranch,
@@ -24,8 +23,8 @@ router.post('/', requireNonViewer, async (req, res, next) => {
       baseMergedConfirmed
     } = req.body || {};
 
-    if (!repositoryId || !repositoryName || !mode) {
-      return res.status(400).json({ error: 'repositoryId, repositoryName and mode are required' });
+    if (!repositoryId || !mode) {
+      return res.status(400).json({ error: 'repositoryId and mode are required' });
     }
     // The base branch must already be merged into the feature branch,
     // otherwise the diff is too large and review results are unreliable.
@@ -57,7 +56,9 @@ router.post('/', requireNonViewer, async (req, res, next) => {
       return res.status(400).json({ error: 'mode must be "branches" or "pr"' });
     }
 
-    const repo = await reviews.upsertRepository(provider.name, String(repositoryId), repositoryName);
+    // The name selects the clone URL and cache directory, so never take it from the client
+    const { id, name } = await provider.getRepository(repositoryId);
+    const repo = await reviews.upsertRepository(provider.name, id, name);
     const job = await reviews.createJob({
       repositoryId: repo.id,
       userId: req.user.id,
@@ -116,13 +117,13 @@ router.post('/:id/cancel', requireNonViewer, async (req, res, next) => {
       return res.status(400).json({ error: `Cannot cancel a ${job.status} review` });
     }
 
-    await reviews.setStatus(job.id, 'cancelled');
+    if (!(await reviews.transition(job.id, ['pending', 'running'], 'cancelled'))) {
+      return res.status(400).json({ error: 'Review has already finished' });
+    }
+    const heldByWorker = activeJobs.abort(job.id);
     await reviews.appendLog(job.id, `Review cancelled by ${req.user.email}`);
-    if (job.status === 'running') {
-      // The worker observes the cancelled status and sends the notification
-      ocrRunner.kill(job.id);
-    } else {
-      // Pending jobs are skipped by the worker, so notify from here
+    // A worker holding the job stops it and sends the notification itself
+    if (!heldByWorker) {
       slackNotifier.notifyReviewFinished({ ...job, status: 'cancelled' });
     }
 
