@@ -112,13 +112,13 @@ async function runReview(job, signal) {
     const { cwd, baseSha, headSha } = await repoCache.prepareReview(job, { log, signal });
     if (job.base_sha == null && !(await reviews.pinLegacyJob(id, attempt, baseSha, headSha))) return;
 
-    const { exitCode, stdout, stderr, timedOut } = await ocrRunner.run({
+    const { exitCode, stdout, stderr, timedOut, failureReason } = await ocrRunner.run({
       cwd, baseSha, headSha, llm, signal, onLog: log
     });
     if (signal.aborted) return;
 
     const parsed = ocrRunner.parseOutput(stdout);
-    const summary = buildSummary(parsed, exitCode);
+    const summary = failureReason ? `${llm.name} request failed (${failureReason})` : buildSummary(parsed, exitCode);
     // Best-effort: returns null on failure, the UI then falls back to raw output
     const suggestions = buildSuggestions({ parsed, rawStdout: stdout });
     if (suggestions) await log(`Generated diffs for ${suggestions.length} suggestion(s)`);
@@ -142,7 +142,7 @@ async function runReview(job, signal) {
       rawStdout: stdout, rawStderr: stderr, exitCode, summary
     };
     if (timedOut) error = `OCR timed out after ${config.timeouts.ocrMs / 60000} min`;
-    else if (exitCode !== 0) error = `OCR exited with code ${exitCode}`;
+    else if (exitCode !== 0) error = summary;
   } catch (err) {
     error = err.message || 'Review execution failed';
   }

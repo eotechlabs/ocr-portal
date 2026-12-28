@@ -39,7 +39,7 @@ cp .env.example .env
 | `LLM_DEFAULT_PROVIDER` | Initial choice of `anthropic` or `openai` |
 | `LLM_ANTHROPIC_API_KEY`, `LLM_ANTHROPIC_MODEL` | Enable Anthropic with a key and one model ID |
 | `LLM_OPENAI_API_KEY`, `LLM_OPENAI_MODEL` | Enable OpenAI with a key and one model ID |
-| `LLM_ANTHROPIC_URL`, `LLM_OPENAI_URL` | Optional overrides for the full Messages or Chat Completions endpoint |
+| `LLM_ANTHROPIC_URL`, `LLM_OPENAI_URL` | Optional full Messages, Responses or Chat Completions endpoint |
 | `GIT_TIMEOUT_MINUTES`, `OCR_TIMEOUT_MINUTES` | Optional time limits per git command (default 15) and per OCR run (default 60) |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Default admin user (seeded/synced on startup) |
 | `SLACK_ENABLED` | Optional: `true` to send Slack notifications when reviews finish |
@@ -61,8 +61,16 @@ docker compose up -d --build
 ### Review providers
 
 Set a key and one model per provider in `.env`. Use a model available to your
-account. The URLs in `.env.example` are the defaults. Leave a key blank to
+account. Leave a key blank to
 disable that provider. Apply changes with `npm run docker:rebuild`.
+
+For GPT-6.3 Astra, use `LLM_OPENAI_URL=https://api.openai.com/v1/responses`.
+OCR needs function tools for reviews. The portal selects the Responses protocol
+for endpoints ending in `/responses`. For GPT-6 Astra models, it also switches
+the original OpenAI `https://api.openai.com/v1/chat/completions` URL to Responses
+automatically, including when the URL is omitted. Other models retain Chat
+Completions when the URL is omitted. Custom gateways keep their configured
+URL and must expose a compatible endpoint.
 
 On **New Review**, choose a provider such as **OpenAI (gpt-5.4)**. You can
 change it after previewing the diff. Creating a review saves the provider for
@@ -97,7 +105,7 @@ Browser ── REST API ── Express (Node.js)
                                ├─ RepoCache   /data/repos/<provider>/<repo>
                                │              clone on first use, fetch after
                                └─ OcrRunner   ocr review --from <base-sha>
-                                              --to <head-sha> --format json
+                                              --to <head-sha> --format json --audience agent
 ```
 
 - Migrations run automatically on startup; the default admin is seeded (and its
@@ -130,7 +138,7 @@ after a force push, the job fails and you can launch a new review.
 ### Delivery and database upgrades
 
 Run one portal instance per repository cache. Git operations on the same
-repository are serialized inside the process. The Docker image pins OCR 1.3.1
+repository are serialized inside the process. The Docker image pins OCR 1.15.4
 and disables automatic CLI updates.
 
 Migrations run at startup. Migration 007 leaves provider and model unknown for
@@ -205,13 +213,13 @@ DATABASE_URL=postgresql://user:pass@localhost:5432/ocr_portal \
 QUEUE_URL=redis://localhost:6379/0 \
 REPOS_CACHE_DIR=./data/repos REVIEWS_DIR=./data/reviews LOGS_DIR=./data/logs \
 GIT_PROVIDER=github GIT_HOST=https://github.com GIT_TOKEN=... \
-LLM_OPENAI_API_KEY=... LLM_OPENAI_MODEL=gpt-5.4 \
+LLM_OPENAI_API_KEY=... LLM_OPENAI_MODEL=gpt-6.3-astra \
 ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD=secret \
 npm run dev
 ```
 
 Running reviews locally also requires the OCR CLI
-(`npm install -g @alibaba-group/open-code-review@1.3.1`). Use `OCR_NO_UPDATE=1`
+(`npm install -g @alibaba-group/open-code-review@1.15.4`). Use `OCR_NO_UPDATE=1`
 to keep that version.
 
 ### Tests

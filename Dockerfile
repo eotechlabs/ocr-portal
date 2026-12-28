@@ -8,7 +8,7 @@ RUN apt-get update && \
     && rm -rf /var/lib/apt/lists/*
 
 ENV OCR_NO_UPDATE=1
-RUN npm install -g @alibaba-group/open-code-review@1.3.1
+RUN npm install -g @alibaba-group/open-code-review@1.15.4
 
 WORKDIR /app
 

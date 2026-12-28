@@ -2,6 +2,7 @@
 
 const config = require('../config');
 const { withOcrEnv } = require('./ocrEnv');
+const { readOcrFailure } = require('./ocrFailure');
 const { runProcess } = require('./processRunner');
 
 // A credential echoed by the CLI can span two stderr chunks. Keep a bounded
@@ -39,16 +40,23 @@ class OcrRunner {
       'review',
       '--from', baseSha,
       '--to', headSha,
-      '--format', 'json'
+      '--format', 'json',
+      '--audience', 'agent' // Human progress can include raw provider errors.
     ];
 
     onLog(`OCR started: ocr ${args.join(' ')}`);
 
     let result;
     try {
-      result = await withOcrEnv(llm, (env) => runProcess('ocr', args, {
-        cwd, env, timeoutMs: config.timeouts.ocrMs, signal, onStderr
-      }));
+      result = await withOcrEnv(llm, async (env) => {
+        const output = await runProcess('ocr', args, {
+          cwd, env, timeoutMs: config.timeouts.ocrMs, signal, onStderr
+        });
+        if (output.exitCode && !output.timedOut && !signal?.aborted) {
+          output.failureReason = await readOcrFailure(env.OCR_HOME);
+        }
+        return output;
+      });
       onStderr('\n'); // Flush any unterminated final line.
     } catch (err) {
       throw new Error(`Failed to start OCR CLI: ${redact(err.message)}`);

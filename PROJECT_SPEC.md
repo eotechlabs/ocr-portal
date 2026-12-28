@@ -233,13 +233,13 @@ OCR is installed inside Docker image.
 
 Installation:
 
-`npm install -g @alibaba-group/open-code-review@1.3.1` with `OCR_NO_UPDATE=1`.
+`npm install -g @alibaba-group/open-code-review@1.15.4` with `OCR_NO_UPDATE=1`.
 
 OCR is executed through child process execution.
 
 Example:
 
-`ocr review --from <base-sha> --to <head-sha> --format json`
+`ocr review --from <base-sha> --to <head-sha> --format json --audience agent`
 
 The application must capture:
 
@@ -300,7 +300,11 @@ recorded on the review when known.
 # LLM Configuration
 
 Each provider has one server-configured model. The portal supports Anthropic
-Messages and OpenAI Chat Completions through OCR 1.3.1.
+Messages, OpenAI Responses and OpenAI Chat Completions through OCR 1.15.4.
+Use Responses for GPT-6 Astra on the official OpenAI endpoint. A custom
+gateway selects Responses by specifying a URL ending in `/responses`.
+Report the HTTP status and recognized failure identifiers when available.
+Keep raw provider error messages and private OCR session files out of the logs.
 
 | Provider | API key | Model | Optional endpoint |
 | --- | --- | --- | --- |

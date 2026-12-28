@@ -34,6 +34,18 @@ function ocrEnv(llm) {
   if (!llm) return env;
   const anthropic = llm.id === 'anthropic';
   env.OCR_LLM_URL = llm.url;
+  env.OCR_LLM_PROTOCOL = anthropic ? 'anthropic' : 'openai';
+  if (!anthropic) {
+    const url = new URL(llm.url);
+    // Astra needs Responses for OCR's function tools. Migrate the original
+    // OpenAI endpoint only, never reinterpret a custom gateway's chat route.
+    if (url.origin === 'https://api.openai.com' && /^\/v1\/chat\/completions\/?$/.test(url.pathname)
+        && /^gpt-6(?:\.\d+)?-astra(?:-|$)/.test(llm.model)) {
+      url.pathname = '/v1/responses';
+      env.OCR_LLM_URL = url.href;
+    }
+    if (/\/responses\/?$/.test(url.pathname)) env.OCR_LLM_PROTOCOL = 'openai-responses';
+  }
   env.OCR_LLM_MODEL = llm.model;
   env.OCR_LLM_TOKEN = llm.apiKey;
   env.OCR_USE_ANTHROPIC = String(anthropic);
@@ -46,7 +58,7 @@ function ocrEnv(llm) {
 async function withOcrEnv(llm, run) {
   const home = await mkdtemp(path.join(os.tmpdir(), 'ocr-home-'));
   try {
-    return await run({ ...ocrEnv(llm), HOME: home });
+    return await run({ ...ocrEnv(llm), HOME: home, OCR_HOME: path.join(home, '.opencodereview') });
   } finally {
     await rm(home, { recursive: true, force: true });
   }

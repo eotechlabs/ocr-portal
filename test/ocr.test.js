@@ -46,6 +46,7 @@ function fakeOcr(t, script, timeoutMs = 5000) {
     OCR_OPENAI_API_KEY: 'legacy', OCR_ANTHROPIC_API_KEY: 'legacy',
     LLM_DEFAULT: 'legacy', LLM_OPENAI_API_KEY: openai.apiKey, LLM_ANTHROPIC_API_KEY: anthropic.apiKey,
     ANTHROPIC_API_KEY: 'legacy', ANTHROPIC_BASE_URL: 'legacy', OPENAI_API_KEY: 'legacy',
+    OCR_HOME: home, OCR_LLM_PROTOCOL: 'legacy',
     OCR_LOG_LEVEL: 'warn', OTEL_SERVICE_NAME: 'ocr', GIT_TOKEN: 'test-git',
     DATABASE_URL: 'postgresql://unused', SLACK_BOT_TOKEN: 'test-slack',
     APP_SECRET: 'test-secret', ADMIN_PASSWORD: 'test-password'
@@ -79,11 +80,13 @@ test('concurrent OCR runs use the selected provider and a fresh home per invocat
     assert.equal(result.stderr.trim(), 'progress');
     assert.doesNotMatch(result.stdout, /legacy|test-anthropic-key|test-openai-key/);
     const { args, cwd, env, correctKey } = JSON.parse(result.stdout);
-    assert.deepEqual(args, ['review', '--from', baseSha, '--to', headSha, '--format', 'json']);
+    assert.deepEqual(args, ['review', '--from', baseSha, '--to', headSha, '--format', 'json', '--audience', 'agent']);
     assert.equal(cwd, fs.realpathSync(options.cwd));
     assert.ok(correctKey);
     assert.equal(env.OCR_LLM_TOKEN, '[REDACTED]');
     assert.equal(env.OCR_LLM_URL, llm.url);
+    assert.equal(env.OCR_LLM_PROTOCOL, llm.id);
+    assert.equal(env.OCR_HOME, path.join(env.HOME, '.opencodereview'));
     assert.equal(env.OCR_LLM_MODEL, llm.model);
     assert.equal(env.OCR_USE_ANTHROPIC, String(llm.id === 'anthropic'));
     assert.equal(env.OCR_LLM_AUTH_HEADER, llm.id === 'anthropic' ? llm.authHeader || 'x-api-key' : undefined);
@@ -101,6 +104,54 @@ test('concurrent OCR runs use the selected provider and a fresh home per invocat
   assert.ok(fs.existsSync(path.join(process.env.HOME, '.opencodereview', 'config.json')));
 });
 
+test('Astra uses Responses on OpenAI while custom endpoints retain their protocol', async (t) => {
+  const options = fakeOcr(t, `
+    const {OCR_LLM_URL: url, OCR_LLM_PROTOCOL: protocol, OCR_LLM_MODEL: model} = process.env;
+    console.log(JSON.stringify({url, protocol, model}));
+  `);
+  const astra = 'gpt-6.3-astra';
+  const oldUrl = 'https://api.openai.com/v1/chat/completions';
+  const newUrl = 'https://api.openai.com/v1/responses';
+  const gateway = 'https://proxy.invalid/v1/responses';
+  for (const [model, url, target, protocol] of [
+    [astra, oldUrl, newUrl, 'openai-responses'],
+    [astra, newUrl, newUrl, 'openai-responses'],
+    ['gpt-5.4', oldUrl, oldUrl, 'openai'],
+    [astra, openai.url, openai.url, 'openai'],
+    [astra, gateway, gateway, 'openai-responses']
+  ]) {
+    const result = await ocr.run({ ...options, llm: { ...openai, url, model } });
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { url: target, protocol, model });
+  }
+});
+
+test('failed reviews report safe HTTP metadata before private OCR sessions are deleted', async (t) => {
+  const options = fakeOcr(t, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const repo = path.join(process.env.OCR_HOME, 'sessions', 'repo');
+    fs.mkdirSync(repo, {recursive:true});
+    const message = 'private source and ' + process.env.OCR_LLM_TOKEN;
+    const error = 'POST "https://private.invalid": 400 Bad Request ' +
+      JSON.stringify({message, type:'invalid_request_error', code:'secret-code', param:'reasoning_effort'});
+    const records = [
+      {type:'llm_request', messages:[message.repeat(10000)]},
+      {type:'llm_error', taskType:'main_task', error},
+      {type:'llm_error', taskType:'plan_task', error:'POST "private": 401 Unauthorized'}
+    ];
+    fs.writeFileSync(path.join(repo, 'run.jsonl'), records.map(r => JSON.stringify(r)).join('\\n') + '\\n{');
+    console.error('review failed');
+    process.exitCode = 1;
+  `);
+  const logs = [];
+  const result = await ocr.run({ ...options, llm: openai, onLog: msg => logs.push(msg) });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.failureReason, 'HTTP 400, invalid_request_error, parameter reasoning_effort');
+  assert.doesNotMatch(JSON.stringify({ result, logs }), /secret-code|private|test-openai-key/);
+  assert.ok(!fs.readdirSync(options.cwd).some(name => name.startsWith('ocr-home-')));
+});
+
 test('logs and CLI output redact credentials even across stderr chunks', async (t) => {
   const options = fakeOcr(t, `
     const key = process.env.OCR_LLM_TOKEN;
@@ -115,6 +166,7 @@ test('logs and CLI output redact credentials even across stderr chunks', async (
   const logs = [];
   const result = await ocr.run({ ...options, onLog: (message) => logs.push(message) });
   assert.equal(result.exitCode, 1);
+  assert.equal(result.failureReason, null);
   assert.equal(result.stderr, 'token=[REDACTED]\nretry [REDACTED]');
   assert.equal(JSON.parse(result.stdout).message, '[REDACTED] and [REDACTED]');
   assert.ok(logs.includes('[ocr] token=[REDACTED]'));
