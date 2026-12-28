@@ -243,6 +243,7 @@ pre.logs {
 
 .meta-grid { display: grid; grid-template-columns: 160px 1fr; gap: 6px 14px; }
 .meta-grid .k { color: var(--text-dim); }
+.commit-sha { overflow-wrap: anywhere; font-size: 13px; }
 
 .finding {
   border: 1px solid var(--border);
@@ -262,7 +263,7 @@ pre.logs {
   text-transform: uppercase;
   letter-spacing: 0.5px;
 }
-.finding pre.code {
+.finding pre.code, #diff-preview pre.code {
   background: #010409;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -286,6 +287,8 @@ pre.code.diff { padding: 0; }
 }
 .diff-line.add { background: rgba(63, 185, 80, 0.15); color: #7ee2a8; }
 .diff-line.del { background: rgba(248, 81, 73, 0.15); color: #ffa198; }
+.diff-line.file { background: var(--bg-hover); padding-block: 6px; font-weight: 600; }
+.diff-line.hunk { background: rgba(79, 143, 247, 0.13); color: #9dc5ff; }
 
 .result-head {
   display: flex;
@@ -294,6 +297,36 @@ pre.code.diff { padding: 0; }
   gap: 12px;
 }
 .result-head h2 { margin: 20px 0 10px; }
+
+/* Git diff preview */
+.review-form { min-width: 0; overflow-wrap: anywhere; }
+#diff-preview { scroll-margin-top: 16px; }
+.preview-header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 20px 0 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+.preview-header h2 { margin: 0 auto 0 0; }
+.preview-header .additions { color: #7ee2a8; }
+.preview-header .deletions { color: #ffa198; }
+.preview-commits {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 6px 12px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+.preview-commits .commit-sha { grid-column: 3; color: var(--text-dim); }
+@media (max-width: 900px) {
+  .preview-commits { grid-template-columns: auto minmax(0, 1fr); }
+  .preview-commits .commit-sha { grid-column: 2; }
+}
+.preview-warning { color: var(--yellow); margin: 10px 0; }
+#diff-preview pre.diff { max-height: min(52vh, 550px); overflow: auto; padding: 0; }
 
 /* Pre-launch confirmation */
 .confirm-box {

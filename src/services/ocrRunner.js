@@ -14,14 +14,14 @@ const { runProcess } = require('./processRunner');
  */
 class OcrRunner {
   /**
-   * Run `ocr review --from origin/<base> --to <feature> --format json`
+   * Run `ocr review --from <base SHA> --to <head SHA> --format json`
    * inside the repository directory.
    */
-  async run({ cwd, baseBranch, featureBranch, signal, onLog = () => {} }) {
+  async run({ cwd, baseSha, headSha, signal, onLog = () => {} }) {
     const args = [
       'review',
-      '--from', `origin/${baseBranch}`,
-      '--to', featureBranch,
+      '--from', baseSha,
+      '--to', headSha,
       '--format', 'json'
     ];
 
@@ -63,34 +63,31 @@ class OcrRunner {
   parseTokenUsage(parsed) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
 
-    const usage =
-      parsed.summary ||
-      parsed.usage ||
-      parsed.token_usage ||
-      parsed.tokenUsage ||
-      parsed.tokens ||
-      parsed.meta?.usage ||
-      parsed.stats?.usage;
-    if (!usage || typeof usage !== 'object') return null;
+    const candidates = [
+      parsed.summary, parsed.usage, parsed.token_usage, parsed.tokenUsage,
+      parsed.tokens, parsed.meta?.usage, parsed.stats?.usage
+    ];
 
     const toInt = (v) => {
       const n = Number(v);
       return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
     };
 
-    const inputTokens = toInt(
-      usage.input_tokens ?? usage.prompt_tokens ?? usage.inputTokens ?? usage.promptTokens ?? usage.input
-    );
-    const outputTokens = toInt(
-      usage.output_tokens ?? usage.completion_tokens ?? usage.outputTokens ?? usage.completionTokens ?? usage.output
-    );
-    let totalTokens = toInt(usage.total_tokens ?? usage.totalTokens ?? usage.total);
-    if (totalTokens == null && (inputTokens != null || outputTokens != null)) {
-      totalTokens = (inputTokens || 0) + (outputTokens || 0);
-    }
+    for (const usage of candidates) {
+      if (!usage || typeof usage !== 'object') continue;
+      const inputTokens = toInt(
+        usage.input_tokens ?? usage.prompt_tokens ?? usage.inputTokens ?? usage.promptTokens ?? usage.input
+      );
+      const outputTokens = toInt(
+        usage.output_tokens ?? usage.completion_tokens ?? usage.outputTokens ?? usage.completionTokens ?? usage.output
+      );
+      let totalTokens = toInt(usage.total_tokens ?? usage.totalTokens ?? usage.total);
+      if (inputTokens == null && outputTokens == null && totalTokens == null) continue;
 
-    if (inputTokens == null && outputTokens == null && totalTokens == null) return null;
-    return { inputTokens, outputTokens, totalTokens };
+      totalTokens ??= (inputTokens ?? 0) + (outputTokens ?? 0);
+      return { inputTokens, outputTokens, totalTokens };
+    }
+    return null;
   }
 
   /** Try to extract the JSON document from OCR stdout. */

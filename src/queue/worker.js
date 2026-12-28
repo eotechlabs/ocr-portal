@@ -1,8 +1,9 @@
 'use strict';
 
 const { Worker } = require('bullmq');
+const { setTimeout: delay } = require('node:timers/promises');
 const config = require('../config');
-const { QUEUE_NAME, createConnection } = require('./queue');
+const { QUEUE_NAME, createConnection, startDispatcher } = require('./queue');
 const { provider } = require('../providers');
 const RepoCache = require('../services/repoCache');
 const ocrRunner = require('../services/ocrRunner');
@@ -12,6 +13,7 @@ const slackNotifier = require('../services/slackNotifier');
 const { buildSuggestions } = require('../services/suggestionDiff');
 
 const repoCache = new RepoCache(provider);
+const MAX_ATTEMPTS = 3;
 
 function buildSummary(parsed, exitCode) {
   if (exitCode !== 0) return `OCR exited with code ${exitCode}`;
@@ -22,74 +24,94 @@ function buildSummary(parsed, exitCode) {
   return 'Review completed';
 }
 
-async function processReview(job) {
-  const { reviewJobId } = job.data;
-  // Registered before the job is claimed so that no cancellation is missed
-  const signal = activeJobs.register(reviewJobId);
+function keepLease(id, attempt) {
+  // Stop before the 90-second DB lease expires, including if a query hangs.
+  const deadline = setTimeout(() => activeJobs.abort(id), 75000);
+  let stopped = false;
+  let renewing = false;
+  const heartbeat = setInterval(async () => {
+    if (renewing) return;
+    renewing = true;
+    try {
+      const held = await reviews.renewLease(id, attempt);
+      if (stopped) return;
+      if (held) deadline.refresh();
+      else activeJobs.abort(id);
+    } catch (err) {
+      console.error(`[job ${id}] Lease renewal failed:`, err.message);
+    } finally {
+      renewing = false;
+    }
+  }, 20000);
+  return () => {
+    stopped = true;
+    clearTimeout(deadline);
+    clearInterval(heartbeat);
+  };
+}
+
+async function processReview({ data: { reviewJobId: id } }) {
+  const attempt = await reviews.claimJob(id);
+  if (!attempt) return; // A duplicate, a finished job or a pending cancellation.
+
+  const signal = activeJobs.register(id);
+  const stop = keepLease(id, attempt);
   try {
-    await runReview(reviewJobId, signal);
+    const job = await reviews.getJob(id);
+    if (job?.status !== 'running' || job.attempt !== attempt) return;
+    await runReview(job, signal);
   } finally {
-    activeJobs.unregister(reviewJobId);
+    stop();
+    activeJobs.unregister(id);
   }
 }
 
-async function runReview(reviewJobId, signal) {
-  const reviewJob = await reviews.getJob(reviewJobId);
-  if (!reviewJob) {
-    console.error(`Review job ${reviewJobId} not found, skipping`);
-    return;
+// Retry a lost connection with the output we already paid for. A data error
+// (e.g. JSONB rejecting a Unicode NUL) should never trigger another OCR run.
+async function persist(job, signal, error, result) {
+  const { id, attempt } = job;
+  for (let retry = 0; !signal.aborted; retry++) {
+    try {
+      return await reviews.finishJob(id, attempt, error, result);
+    } catch (err) {
+      if (err.code?.startsWith('22') && result) {
+        console.warn(`[job ${id}] PostgreSQL rejected structured output (${err.code}), keeping raw text`);
+        return reviews.finishJob(id, attempt, error, {
+          exitCode: result.exitCode,
+          summary: 'Structured output could not be stored. Showing raw OCR output.',
+          rawStdout: result.rawStdout.replaceAll('\0', '\\0'),
+          rawStderr: result.rawStderr.replaceAll('\0', '\\0')
+        });
+      }
+      if (retry >= 2) throw err;
+      await delay(1000 * (retry + 1));
+    }
   }
+  return false;
+}
 
-  const log = (msg) => reviews.appendLog(reviewJobId, msg).catch(() => {});
-  const startedAt = new Date();
-
-  // "running" is allowed too: BullMQ re-delivers jobs interrupted by a restart
-  const claimed = await reviews.transition(reviewJobId, ['pending', 'running'], 'running', {
-    started_at: startedAt
+async function runReview(job, signal) {
+  const { id, attempt } = job;
+  const log = (msg) => reviews.appendLog(id, msg).catch((err) => {
+    console.error(`[job ${id}] Log write failed:`, err.message);
   });
-  if (!claimed) {
-    await log('Job was cancelled or finished before execution, skipping');
-    if (signal.aborted) {
-      await slackNotifier.notifyReviewFinished(await reviews.getJob(reviewJobId));
-    }
-    return;
-  }
-
-  /** Store the final status, unless the review was cancelled while it ran. */
-  const finish = async (status, error, message, slackExtra) => {
-    const finishedAt = new Date();
-    const duration = Math.round((finishedAt - startedAt) / 1000);
-    const timing = { finished_at: finishedAt, duration_seconds: duration };
-
-    if (await reviews.transition(reviewJobId, ['running'], status, { ...timing, error })) {
-      await log(message || `Review ${status} in ${duration}s`);
-      await slackNotifier.notifyReviewFinished(await reviews.getJob(reviewJobId), slackExtra);
-      return;
-    }
-    if (!(await reviews.transition(reviewJobId, ['cancelled'], 'cancelled', timing))) return;
-    await log('Review cancelled');
-    await slackNotifier.notifyReviewFinished(await reviews.getJob(reviewJobId));
-  };
 
   await log(
-    `Review started by ${reviewJob.user_email} for ${reviewJob.repository_name} ` +
-      `(${reviewJob.base_branch} -> ${reviewJob.feature_branch})`
+    `Review started by ${job.user_email} for ${job.repository_name} ` +
+      `(${job.base_branch} -> ${job.feature_branch}), attempt ${attempt}`
   );
 
+  let result;
+  let error = null;
   try {
-    const repoDir = await repoCache.ensure(reviewJob.repository_name, { log, signal });
-    await repoCache.checkoutBranch(reviewJob.repository_name, reviewJob.feature_branch, {
-      log,
-      signal
-    });
+    if (attempt > MAX_ATTEMPTS) throw new Error('Review interrupted three times. Please launch a new review.');
+    const { cwd, baseSha, headSha } = await repoCache.prepareReview(job, { log, signal });
+    if (job.base_sha == null && !(await reviews.pinLegacyJob(id, attempt, baseSha, headSha))) return;
 
     const { exitCode, stdout, stderr, timedOut } = await ocrRunner.run({
-      cwd: repoDir,
-      baseBranch: reviewJob.base_branch,
-      featureBranch: reviewJob.feature_branch,
-      signal,
-      onLog: log
+      cwd, baseSha, headSha, signal, onLog: log
     });
+    if (signal.aborted) return;
 
     const parsed = ocrRunner.parseOutput(stdout);
     const summary = buildSummary(parsed, exitCode);
@@ -111,35 +133,36 @@ async function runReview(reviewJobId, signal) {
       await log(`Warning: token usage parsing failed: ${err.message}`);
     }
 
-    await reviews.saveResult({
-      jobId: reviewJobId,
-      ocrOutputJson: parsed,
-      suggestionsJson: suggestions,
-      tokenUsage,
-      rawStdout: stdout,
-      rawStderr: stderr,
-      exitCode,
-      summary
-    });
-
-    if (timedOut) {
-      throw new Error(`OCR timed out after ${config.timeouts.ocrMs / 60000} min`);
-    }
-    const error = exitCode === 0 ? null : `OCR exited with code ${exitCode}`;
-    await finish(error ? 'failed' : 'completed', error, null, { summary });
+    result = {
+      ocrOutputJson: parsed, suggestionsJson: suggestions, tokenUsage,
+      rawStdout: stdout, rawStderr: stderr, exitCode, summary
+    };
+    if (timedOut) error = `OCR timed out after ${config.timeouts.ocrMs / 60000} min`;
+    else if (exitCode !== 0) error = `OCR exited with code ${exitCode}`;
   } catch (err) {
-    await finish('failed', err.message, `Review failed: ${err.message}`, { error: err.message });
+    error = err.message || 'Review execution failed';
   }
+
+  if (signal.aborted) return; // Cancellation is recorded by the API, a lost lease is retried.
+  if (!(await persist(job, signal, error, result))) return;
+  await log(error ? `Review failed: ${error}` : 'Review completed');
+  await slackNotifier.notifyReviewFinished(
+    await reviews.getJob(id), error ? { error } : { summary: result.summary }
+  );
 }
 
-function startWorker() {
-  const worker = new Worker(QUEUE_NAME, processReview, {
-    connection: createConnection(),
-    concurrency: 1
-  });
+function startWorker(queueName = QUEUE_NAME) {
+  const connection = createConnection();
+  const worker = new Worker(queueName, processReview, { connection, concurrency: 1 });
   worker.on('error', (err) => console.error('Worker error:', err.message));
+  worker.on('failed', (job, err) => console.error(`Worker failed for ${job?.id}:`, err.message));
+  const stopDispatcher = startDispatcher(queueName);
+  worker.once('closed', () => {
+    connection.disconnect();
+    stopDispatcher().catch((err) => console.error('Queue shutdown failed:', err.message));
+  });
   console.log('Review worker started');
   return worker;
 }
 
-module.exports = { startWorker };
+module.exports = { startWorker, processReview };

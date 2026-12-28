@@ -76,6 +76,14 @@ Stores:
 - review queue
 - background jobs
 
+PostgreSQL is the source of truth for delivery. A job and its confirmation
+log are inserted together. The dispatcher reconciles pending jobs and expired
+worker leases with BullMQ at startup, on reconnect and every 15 seconds.
+Each review has a stable queue ID. Workers renew the lease every 20 seconds
+and can reclaim it after 90 seconds without renewal. Only the current attempt
+may commit a result and final status, in one atomic operation. Cancellation
+prevents subsequent writes of results. Limit interrupted runs to three attempts.
+
 ### OCR Runner
 
 Runs inside the same container initially.
@@ -161,11 +169,17 @@ Requirements:
 - matching is case-insensitive substring match; for PRs / MRs the
   query matches number, title, source branch and target branch
 
-## Pre-launch Confirmation
+## Diff preview and pre-launch confirmation
 
-A review must be launched only when the parent (base) branch has already
-been merged into the feature branch. Otherwise the diff against the parent
-branch becomes too large and the review results are unreliable.
+Before confirmation, the UI shows the Git diff from the common ancestor
+to the head commit for the selected branches or PR/MR. Show both commit
+SHAs, the merge base if different, file and line counts, and a highlighted
+patch. Mark partial output at 256 KiB or 3,000 lines. Show the full counts
+even when the patch is truncated. Hide the launch action for an empty diff.
+Preview requires admin or user access and does not create a job or run OCR.
+
+Users must confirm the base branch has already been merged into the feature
+branch. Warn when the base tip is not an ancestor of the selected head.
 
 Before launching a review the portal must:
 
@@ -188,13 +202,9 @@ Example:
 
 text Repository: backend-api Base branch: main Feature branch: feature/user-search
 
-The portal creates a review job.
-
-OCR is executed as:
-
-bash ocr review \ --from origin/main \ --to feature/user-search \ --format json
-
-inside the repository directory.
+The portal resolves both branch tips through the provider and stores their
+full commit SHAs when creating the job. The worker checks out the saved head
+in detached mode and passes both SHAs to OCR.
 
 ---
 
@@ -207,10 +217,13 @@ User selects:
 
 The portal automatically resolves:
 
-- source branch
+- source repository and branch
 - target branch
+- source and target commit SHAs
 
-and launches OCR.
+The worker can fetch the PR/MR head through the target repository, including
+for forks. If either pinned commit cannot be obtained, the job must fail.
+Only jobs queued before the migration may resolve revisions at execution time.
 
 ---
 
@@ -220,13 +233,13 @@ OCR is installed inside Docker image.
 
 Installation:
 
-bash npm install -g @alibaba-group/open-code-review
+`npm install -g @alibaba-group/open-code-review@1.3.1` with `OCR_NO_UPDATE=1`.
 
 OCR is executed through child process execution.
 
 Example:
 
-bash ocr review \ --from origin/main \ --to feature/login \ --format json
+`ocr review --from <base-sha> --to <head-sha> --format json`
 
 The application must capture:
 
@@ -380,7 +393,7 @@ text pending running completed failed cancelled
 Store:
 
 - repository
-- branch information
+- branch names, source repository and pinned commit SHAs when available
 - pull request information
 - OCR output (raw)
 - parsed suggestions with generated diffs
@@ -411,7 +424,7 @@ text id name provider external_id created_at
 
 ## review_jobs
 
-text id repository_id user_id status created_at started_at finished_at
+text id repository_id user_id status base_sha head_sha source_repository request_id attempt lease_until created_at started_at finished_at
 
 ## review_results
 
@@ -436,7 +449,14 @@ http GET /api/repositories?search=backend GET /api/repositories/:id/branches?sea
 
 ## Reviews
 
-http POST /api/reviews GET /api/reviews GET /api/reviews/:id POST /api/reviews/:id/cancel
+http POST /api/reviews/preview POST /api/reviews GET /api/reviews GET /api/reviews/:id POST /api/reviews/:id/cancel
+
+Preview and launch resolve the selected commits through the configured
+provider. The UI sends the preview's SHAs as `previewBaseSha` and
+`previewHeadSha` on launch. Reject stale previews with HTTP 409. Require
+`baseMergedConfirmed: true` on launch. A `requestId` UUID identifies a
+single launch per user, including retries. API clients may omit both
+preview SHAs and may omit the UUID for backwards compatibility.
 
 `GET /api/reviews` supports server-side pagination via optional query
 parameters:
@@ -504,7 +524,7 @@ Allows selecting:
 - branch mode
 - PR/MR mode
 
-and launching review.
+and previewing the changes before confirming the launch.
 
 Repository, branch and PR/MR selectors are searchable comboboxes:
 the user types a query and matching items are loaded from the server
@@ -515,6 +535,7 @@ the user types a query and matching items are loaded from the server
 Displays:
 
 - status
+- base and head SHAs when recorded, plus the source repository for forks
 - logs
 - OCR output (suggestions rendered as git-style diffs, raw output as
   fallback)

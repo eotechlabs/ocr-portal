@@ -7,7 +7,8 @@ RUN apt-get update && \
       openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @alibaba-group/open-code-review
+ENV OCR_NO_UPDATE=1
+RUN npm install -g @alibaba-group/open-code-review@1.3.1
 
 WORKDIR /app
 

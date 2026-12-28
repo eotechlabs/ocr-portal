@@ -1,6 +1,6 @@
 'use strict';
 
-const { badRequest, assertPrNumber } = require('./validate');
+const { badRequest, assertPrNumber, encodeBranch } = require('./validate');
 
 /** Case-insensitive substring match across any of the given fields. */
 function matches(search, ...fields) {
@@ -69,6 +69,15 @@ class GitLabProvider {
     return branches.map((b) => ({ name: b.name }));
   }
 
+  async getBranchSha(repoId, branch) {
+    assertRepoId(repoId);
+    const data = await this.request(
+      `/projects/${repoId}/repository/branches/${encodeBranch(branch)}`
+    );
+    if (data.name !== branch) throw badRequest('Branch changed, please select it again');
+    return data.commit?.id;
+  }
+
   // GitLab's MR `search` only covers title/description, so filter locally
   // to also match iid and branch names.
   async listPullRequests(repoId, search) {
@@ -82,23 +91,45 @@ class GitLabProvider {
         number: mr.iid,
         title: mr.title,
         sourceBranch: mr.source_branch,
+        sourceProjectId: mr.source_project_id,
         targetBranch: mr.target_branch,
         author: mr.author?.username
       }));
   }
 
-  async getPullRequest(repoId, number) {
+  async getPullRequest(repoId, number, targetName) {
     assertRepoId(repoId);
     assertPrNumber(number);
     const mr = await this.request(
       `/projects/${encodeURIComponent(repoId)}/merge_requests/${number}`
     );
+    // diff_refs.base_sha is the merge base. Pin the current target branch tip.
+    const baseSha = await this.getBranchSha(repoId, mr.target_branch);
+    let sourceRepository = null;
+    if (String(mr.source_project_id) === String(repoId)) {
+      sourceRepository = targetName;
+    } else if (mr.source_project_id != null) {
+      // A private fork can expose its MR head through the target project only.
+      try {
+        sourceRepository = (await this.getRepository(mr.source_project_id)).name;
+      } catch {
+        sourceRepository = `GitLab project #${mr.source_project_id}`;
+      }
+    }
     return {
       number: mr.iid,
       title: mr.title,
       sourceBranch: mr.source_branch,
-      targetBranch: mr.target_branch
+      targetBranch: mr.target_branch,
+      sourceRepository,
+      baseSha,
+      headSha: mr.sha ?? mr.diff_refs?.head_sha
     };
+  }
+
+  pullRequestRef(number) {
+    assertPrNumber(number);
+    return `refs/merge-requests/${number}/head`;
   }
 
   cloneUrl(repoName) {

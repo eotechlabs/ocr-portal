@@ -3,16 +3,16 @@
 Self-hosted web portal for running AI-powered code reviews on Git repositories using
 [Alibaba Open Code Review (OCR)](https://github.com/alibaba/open-code-review).
 
-Select a repository, pick two branches or an open PR/MR, and launch a review — the portal
-clones/updates the repository in a local cache, runs the OCR CLI, and stores statuses, logs
-and results in PostgreSQL.
+Select a repository and two branches or an open PR/MR. Preview the changes, confirm
+the selection and launch a review. The portal runs OCR against those exact commits
+and stores statuses, logs and results in PostgreSQL.
 
 ## Features (MVP)
 
 - Local authentication (email + password), default admin seeded from env
 - GitHub / GitHub Enterprise / GitLab / self-hosted GitLab via env configuration
 - Repository, branch and PR/MR selection in the UI
-- Branch comparison mode and PR/MR mode
+- Branch comparisons and PR/MR reviews, including forks, pinned to exact commits
 - Background review queue (Redis + BullMQ), OCR runs inside the app container
 - Repository cache in `/data/repos` (clone once, fetch afterwards)
 - Review history, live logs and OCR results in the UI
@@ -68,8 +68,8 @@ Browser ── REST API ── Express (Node.js)
                           └─ Worker (same container)
                                ├─ RepoCache   /data/repos/<provider>/<repo>
                                │              clone on first use, fetch after
-                               └─ OcrRunner   ocr review --from origin/<base>
-                                              --to <feature> --format json
+                               └─ OcrRunner   ocr review --from <base-sha>
+                                              --to <head-sha> --format json
 ```
 
 - Migrations run automatically on startup; the default admin is seeded (and its
@@ -77,6 +77,45 @@ Browser ── REST API ── Express (Node.js)
 - OCR is the only review engine; all CLI interaction is isolated in
   `src/services/ocrRunner.js`.
 - Review statuses: `pending`, `running`, `completed`, `failed`, `cancelled`.
+
+### Preview and review revisions
+
+**Preview diff** shows the Git changes from the merge base to the selected head.
+It uses the shared repository cache and makes no LLM calls. The counts cover the
+entire diff. The displayed patch is limited to 256 KiB and 3,000 lines. OCR may
+filter files further. A new push before confirmation requires a fresh preview.
+The portal still asks you to confirm that the base is merged. A warning appears
+when the base tip differs from the merge base.
+
+Admins and users can preview code from repositories accessible to the configured
+Git token. Limit that token to projects all these users may read. Viewers cannot
+preview or launch reviews.
+
+The server resolves both commits through the Git provider when creating a job.
+Review details show the saved SHAs and the source repository for forks. The worker
+fetches missing PR/MR commits through the target repository's
+[GitHub PR ref](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/checking-out-pull-requests-locally)
+or [GitLab MR ref](https://docs.gitlab.com/user/project/merge_requests/merge_request_troubleshooting/).
+It checks out the saved head in detached mode. If a pinned commit is unavailable
+after a force push, the job fails and you can launch a new review.
+
+### Delivery and upgrades from 0.3.0
+
+Run one portal instance per repository cache. Git operations on the same
+repository are serialized inside the process. The Docker image pins OCR 1.3.1
+and disables automatic CLI updates.
+
+Migrations 005 and 006 run at startup. Completed jobs keep their original history.
+Jobs queued without SHAs resolve and save them on the first checkout. A running
+job that already has a saved result is finalized during the upgrade.
+
+PostgreSQL records each launch before the API responds. Redis uses a persistent
+volume and an append-only file. The dispatcher checks pending jobs on launch,
+on Redis connection and every 15 seconds. Workers renew a 90-second lease every
+20 seconds. An interrupted attempt can be reclaimed after the lease expires.
+After three interrupted attempts the job fails. Results and terminal status
+are written atomically. If the worker dies after contacting the LLM and before
+committing the result, recovery may still incur another model call.
 
 ## REST API
 
@@ -88,6 +127,7 @@ Browser ── REST API ── Express (Node.js)
 | GET | `/api/repositories` | List repositories from the Git provider |
 | GET | `/api/repositories/:id/branches` | List branches |
 | GET | `/api/repositories/:id/pull-requests` | List open PRs / MRs |
+| POST | `/api/reviews/preview` | Preview a Git diff without creating a job |
 | POST | `/api/reviews` | Create a review job |
 | GET | `/api/reviews` | List all reviews (visible to every user) |
 | GET | `/api/reviews/:id` | Review details, logs and result |
@@ -95,6 +135,30 @@ Browser ── REST API ── Express (Node.js)
 | GET | `/api/admin/users` | List users (admin) |
 | GET | `/api/admin/repositories` | List known repositories (admin) |
 | GET | `/api/admin/settings` | Provider settings, tokens masked (admin) |
+
+### Launch contract
+
+Send `repositoryId` and either `mode: "pr"` with `prNumber` or `mode: "branches"`
+with `baseBranch` and `featureBranch` to the preview endpoint. Send the same
+selection to the launch endpoint after confirmation, for example
+
+```json
+{
+  "repositoryId": "org/app",
+  "mode": "pr",
+  "prNumber": 42,
+  "baseMergedConfirmed": true,
+  "previewBaseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "previewHeadSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "requestId": "110f4b24-7f6a-4a36-8a19-8ecefa733d04"
+}
+```
+
+Use the preview response's `baseSha` and `headSha` and a fresh UUID per launch.
+Retry the same request with that UUID to get the existing job (HTTP 200).
+A new job returns 201. Changed commits or conflicting reuse of the UUID return
+409. Existing API clients may omit the SHA pair and UUID. In that case the
+server pins the current selection on creation and each POST creates a job.
 
 ## Local development
 
@@ -110,8 +174,24 @@ ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD=secret \
 npm run dev
 ```
 
-Note: running reviews locally also requires the OCR CLI
-(`npm install -g @alibaba-group/open-code-review`).
+Running reviews locally also requires the OCR CLI
+(`npm install -g @alibaba-group/open-code-review@1.3.1`). Use `OCR_NO_UPDATE=1`
+to keep that version.
+
+### Tests
+
+After `npm ci`, run `npm test` with Node.js and Git. The tests use temporary
+repositories, simulated provider responses and a local stand-in for the OCR CLI.
+To include the queue integration suite, supply both test URLs in the environment.
+
+```bash
+TEST_DATABASE_URL=postgresql://user:pass@localhost:5432/ocr_test \
+TEST_QUEUE_URL=redis://localhost:6379/1 npm test
+```
+
+Use test services. The integration suite creates and removes a unique PostgreSQL
+schema and BullMQ queue. It needs permission to create schemas. It does not use
+the portal's database or queue URLs as defaults.
 
 ## Project structure
 

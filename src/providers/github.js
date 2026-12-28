@@ -1,6 +1,6 @@
 'use strict';
 
-const { badRequest, assertPrNumber } = require('./validate');
+const { badRequest, assertPrNumber, encodeBranch } = require('./validate');
 
 /** Case-insensitive substring match across any of the given fields. */
 function matches(search, ...fields) {
@@ -87,6 +87,13 @@ class GitHubProvider {
     return branches.filter((b) => matches(search, b.name)).map((b) => ({ name: b.name }));
   }
 
+  async getBranchSha(repoId, branch) {
+    assertRepoId(repoId);
+    const data = await this.request(`/repos/${repoId}/branches/${encodeBranch(branch)}`);
+    if (data.name !== branch) throw badRequest('Branch changed, please select it again');
+    return data.commit?.sha;
+  }
+
   async listPullRequests(repoId, search) {
     assertRepoId(repoId);
     const prs = await this.requestPaged(`/repos/${repoId}/pulls?state=open`, search ? 3 : 1);
@@ -96,6 +103,7 @@ class GitHubProvider {
         number: pr.number,
         title: pr.title,
         sourceBranch: pr.head.ref,
+        sourceRepository: pr.head.repo?.full_name ?? null,
         targetBranch: pr.base.ref,
         author: pr.user?.login
       }));
@@ -109,8 +117,16 @@ class GitHubProvider {
       number: pr.number,
       title: pr.title,
       sourceBranch: pr.head.ref,
-      targetBranch: pr.base.ref
+      targetBranch: pr.base.ref,
+      sourceRepository: pr.head.repo?.full_name ?? null,
+      baseSha: pr.base.sha,
+      headSha: pr.head.sha
     };
+  }
+
+  pullRequestRef(number) {
+    assertPrNumber(number);
+    return `refs/pull/${number}/head`;
   }
 
   cloneUrl(repoName) {

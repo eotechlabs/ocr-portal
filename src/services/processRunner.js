@@ -1,10 +1,33 @@
 'use strict';
 
 const { spawn } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 
 const KILL_GRACE_MS = 10 * 1000;
 
 const active = new Set();
+
+// Drain the pipe even when the caller only wants a bounded prefix. Do not
+// flush an incomplete UTF-8 sequence at the byte limit.
+function capture(stream, maxBytes, onText) {
+  const result = { text: '', truncated: false };
+  let remaining = maxBytes;
+  stream.setEncoding('utf8');
+  stream.on('data', (text) => {
+    if (result.truncated) return;
+    if (Number.isFinite(remaining)) {
+      const size = Buffer.byteLength(text);
+      if (size > remaining) {
+        text = new StringDecoder('utf8').write(Buffer.from(text).subarray(0, remaining));
+        result.truncated = true;
+      }
+      remaining -= size;
+    }
+    result.text += text;
+    if (text) onText?.(text);
+  });
+  return result;
+}
 
 /** Signal the whole process group, so children of CLI wrappers are stopped too. */
 function killGroup(child, sig) {
@@ -18,13 +41,15 @@ function killGroup(child, sig) {
 /**
  * Run a command in its own process group.
  * On abort or timeout the group gets SIGTERM, then SIGKILL after a grace period.
- * Resolves once the process has ended: { exitCode, signal, stdout, stderr, timedOut }.
+ * maxOutputBytes limits each output stream independently (unlimited by default).
  * Rejects only when the process cannot be started.
  */
-function runProcess(command, args, { cwd, env, timeoutMs, signal, onStderr = () => {} } = {}) {
+function runProcess(command, args, { cwd, env, timeoutMs, signal, onStderr, maxOutputBytes = Infinity } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      return resolve({ exitCode: null, signal: null, stdout: '', stderr: '', timedOut: false });
+      return resolve({
+        exitCode: null, signal: null, stdout: '', stderr: '', timedOut: false, stdoutTruncated: false
+      });
     }
 
     const child = spawn(command, args, {
@@ -35,8 +60,8 @@ function runProcess(command, args, { cwd, env, timeoutMs, signal, onStderr = () 
     });
     active.add(child);
 
-    let stdout = '';
-    let stderr = '';
+    const stdout = capture(child.stdout, maxOutputBytes);
+    const stderr = capture(child.stderr, maxOutputBytes, onStderr);
     let timedOut = false;
     let killTimer = null;
 
@@ -58,21 +83,16 @@ function runProcess(command, args, { cwd, env, timeoutMs, signal, onStderr = () 
       active.delete(child);
     };
 
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString();
-    });
-    child.stderr.on('data', (chunk) => {
-      const text = chunk.toString();
-      stderr += text;
-      onStderr(text);
-    });
     child.on('error', (err) => {
       cleanup();
       reject(err);
     });
     child.on('close', (exitCode, exitSignal) => {
       cleanup();
-      resolve({ exitCode, signal: exitSignal, stdout, stderr, timedOut });
+      resolve({
+        exitCode, signal: exitSignal, timedOut,
+        stdout: stdout.text, stderr: stderr.text, stdoutTruncated: stdout.truncated
+      });
     });
   });
 }

@@ -14,11 +14,13 @@ async function api(path, options = {}) {
     throw new Error('Not authenticated');
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) {
+    throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status });
+  }
   return data;
 }
 
-const state = { user: null, pollTimer: null, versions: null, dashboardPage: 1 };
+const state = { user: null, pollTimer: null, versions: null, dashboardPage: 1, page: null };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) =>
@@ -142,12 +144,22 @@ function renderLogin() {
 }
 
 async function renderDashboard(page = state.dashboardPage || 1) {
+  const { signal } = state.page;
   const app = document.getElementById('app');
   app.innerHTML = layout('dashboard', '<h1>Dashboard</h1><div class="muted">Loading…</div>');
   bindLogout();
 
   state.dashboardPage = page;
-  const data = await api(`/reviews?page=${page}`);
+  let data;
+  try {
+    data = await api(`/reviews?page=${page}`, { signal });
+  } catch (err) {
+    if (signal.aborted) return;
+    app.innerHTML = layout('dashboard', `<h1>Dashboard</h1><div class="panel error-msg">${esc(err.message)}</div>`);
+    bindLogout();
+    return;
+  }
+  if (signal.aborted) return;
   const jobs = data.items || [];
   const stats = data.stats || {};
   const totalPages = Math.max(1, Math.ceil((data.total || 0) / (data.limit || 1)));
@@ -213,12 +225,12 @@ async function renderDashboard(page = state.dashboardPage || 1) {
 
 /**
  * Searchable combobox: a text input with a server-filtered dropdown.
- * loadOptions(search) must return [{ value, label, data? }].
+ * loadOptions(search, signal) must return [{ value, label, data? }].
  */
 function createCombobox(root, { placeholder, emptyText, loadOptions, onSelect }) {
   root.classList.add('combobox');
   root.innerHTML = `
-    <input type="text" autocomplete="off" spellcheck="false" placeholder="${esc(placeholder || '')}" />
+    <input id="${root.id}-input" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(placeholder || '')}" />
     <div class="combo-list" style="display:none"></div>`;
   const input = root.querySelector('input');
   const list = root.querySelector('.combo-list');
@@ -226,12 +238,18 @@ function createCombobox(root, { placeholder, emptyText, loadOptions, onSelect })
   let selected = null;
   let options = [];
   let debounceTimer = null;
-  let reqId = 0;
+  let search = null;
   let activeIdx = -1;
 
   const isOpen = () => list.style.display !== 'none';
   const open = () => { list.style.display = ''; };
-  const close = () => { list.style.display = 'none'; activeIdx = -1; };
+  function close() {
+    clearTimeout(debounceTimer);
+    search?.abort();
+    list.style.display = 'none';
+    activeIdx = -1;
+  }
+  state.page.signal.addEventListener('abort', close, { once: true });
 
   function renderList() {
     activeIdx = -1;
@@ -246,16 +264,18 @@ function createCombobox(root, { placeholder, emptyText, loadOptions, onSelect })
   }
 
   async function fetchOptions(query) {
-    const id = ++reqId;
+    search?.abort();
+    search = new AbortController();
+    const { signal } = search;
     list.innerHTML = '<div class="combo-empty">Loading…</div>';
     open();
     try {
-      const result = await loadOptions(query);
-      if (id !== reqId) return;
+      const result = await loadOptions(query, signal);
+      if (signal.aborted) return;
       options = result;
       renderList();
     } catch (err) {
-      if (id !== reqId) return;
+      if (signal.aborted) return;
       options = [];
       list.innerHTML = `<div class="combo-empty error-msg" style="margin:0">${esc(err.message)}</div>`;
     }
@@ -279,7 +299,7 @@ function createCombobox(root, { placeholder, emptyText, loadOptions, onSelect })
       selected = null;
       onSelect?.(null);
     }
-    clearTimeout(debounceTimer);
+    close();
     debounceTimer = setTimeout(() => fetchOptions(input.value.trim()), 250);
   });
 
@@ -304,8 +324,8 @@ function createCombobox(root, { placeholder, emptyText, loadOptions, onSelect })
     }
   });
 
-  // Delay so a mousedown on a list item wins over blur
-  input.addEventListener('blur', () => setTimeout(close, 150));
+  // The list selects on mousedown and prevents focus leaving the input.
+  input.addEventListener('blur', close);
 
   list.addEventListener('mousedown', (e) => {
     const item = e.target.closest('.combo-item');
@@ -335,14 +355,59 @@ function createCombobox(root, { placeholder, emptyText, loadOptions, onSelect })
   };
 }
 
+function sourceBranchLabel(pr, repo) {
+  if (pr.sourceRepository && pr.sourceRepository !== repo.label) {
+    return `${pr.sourceRepository}:${pr.sourceBranch}`;
+  }
+  if (pr.sourceProjectId != null && String(pr.sourceProjectId) !== String(repo.value)) {
+    return `GitLab project #${pr.sourceProjectId}:${pr.sourceBranch}`;
+  }
+  return pr.sourceBranch;
+}
+
+// randomUUID requires a secure context. getRandomValues also works on HTTP intranets.
+function reviewRequestId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return Array.from(bytes, (b, i) =>
+    ([4, 6, 8, 10].includes(i) ? '-' : '') + b.toString(16).padStart(2, '0')
+  ).join('');
+}
+
+function renderDiffPreview(diff, feature) {
+  const { baseBranch, baseSha, headSha, mergeBaseSha, fileCount, additions, deletions } = diff;
+  const diverged = mergeBaseSha && mergeBaseSha !== baseSha;
+  return `
+    <div class="preview-header">
+      <h2>Diff preview</h2>
+      <span>${esc(fileCount)} ${fileCount === 1 ? 'file' : 'files'} changed</span>
+      <span class="additions">+${esc(additions)}</span>
+      <span class="deletions">−${esc(deletions)}</span>
+    </div>
+    <div class="preview-commits">
+      <span class="muted">Base</span><code>${esc(baseBranch)}</code><code class="commit-sha">${esc(baseSha)}</code>
+      <span class="muted">Head</span><code>${esc(feature)}</code><code class="commit-sha">${esc(headSha)}</code>
+      ${diverged ? `<span class="muted">Merge base</span><code class="commit-sha">${esc(mergeBaseSha)}</code>` : ''}
+    </div>
+    ${diverged ? `<p class="preview-warning">The base tip is not an ancestor of the head commit.
+      This diff starts at their common ancestor (merge base).</p>` : ''}
+    ${diff.truncated ? '<p class="preview-warning">Preview truncated. The counts above include all changes.</p>' : ''}
+    ${fileCount === 0
+      ? '<p class="empty">No changes to review. Choose another comparison or refresh the diff.</p>'
+      : renderDiffHtml(diff.patch, true)}`;
+}
+
 async function renderNewReview() {
   const app = document.getElementById('app');
+  const { signal } = state.page;
 
   app.innerHTML = layout(
     'new',
     `<h1>New Review</h1>
-     <div class="panel">
-       <label>Repository</label>
+     <fieldset class="panel review-form" id="review-form">
+       <label for="repo-combo-input">Repository</label>
        <div id="repo-combo"></div>
 
        <div class="mode-toggle">
@@ -351,77 +416,78 @@ async function renderNewReview() {
        </div>
 
        <div id="branches-form" style="display:none">
-         <label>Base branch</label>
+         <label for="base-combo-input">Base branch</label>
          <div id="base-combo"></div>
-         <label>Feature branch</label>
+         <label for="feature-combo-input">Feature branch</label>
          <div id="feature-combo"></div>
        </div>
 
        <div id="pr-form">
-         <label>Pull / Merge Request</label>
+         <label for="pr-combo-input">Pull / Merge Request</label>
          <div id="pr-combo"></div>
        </div>
 
        <div class="btn-row">
-         <button id="launch-btn" disabled>Launch review</button>
+         <button id="preview-btn" disabled>Preview diff</button>
+         <button id="stop-preview-btn" class="secondary" hidden>Cancel</button>
        </div>
 
+       <section id="diff-preview" aria-label="Diff preview" hidden></section>
        <div id="confirm-box" class="confirm-box" style="display:none">
          <div class="confirm-title">Before you launch</div>
          <p id="confirm-text"></p>
-         <p>If the base branch is not merged in, the diff will include unrelated
-            changes and the review results will be unreliable.</p>
+         <p>Otherwise, unrelated changes may affect the review.</p>
          <div class="btn-row">
            <button id="confirm-launch-btn">I confirm — launch review</button>
            <button class="secondary" id="cancel-launch-btn">Cancel</button>
          </div>
        </div>
 
-       <div class="error-msg" id="new-error"></div>
-     </div>`
+       <div class="error-msg" id="new-error" role="alert"></div>
+     </fieldset>`
   );
   bindLogout();
 
   let mode = 'pr';
   let repo = null;
-  const launchBtn = document.getElementById('launch-btn');
+  let previewRequest = null;
+  let pendingBody = null;
+  const form = document.getElementById('review-form');
+  const previewBtn = document.getElementById('preview-btn');
+  const stopBtn = document.getElementById('stop-preview-btn');
+  const preview = document.getElementById('diff-preview');
+  const confirmBox = document.getElementById('confirm-box');
+  const confirmText = document.getElementById('confirm-text');
+  const confirmBtn = document.getElementById('confirm-launch-btn');
   const errEl = document.getElementById('new-error');
-
-  // Defined below; hoisted wrapper so combobox callbacks can use it safely
-  function hideConfirmIfShown() {
-    const box = document.getElementById('confirm-box');
-    if (box && box.style.display !== 'none') hideConfirm();
-  }
 
   const searchSuffix = (search) => (search ? `?search=${encodeURIComponent(search)}` : '');
 
-  const branchLoader = async (search) => {
+  const branchLoader = async (search, signal) => {
     if (!repo) return [];
     const branches = await api(
-      `/repositories/${encodeURIComponent(repo.value)}/branches${searchSuffix(search)}`
+      `/repositories/${encodeURIComponent(repo.value)}/branches${searchSuffix(search)}`, { signal }
     );
     return branches.map((b) => ({ value: b.name, label: b.name }));
   };
 
-  const repoCombo = createCombobox(document.getElementById('repo-combo'), {
+  createCombobox(document.getElementById('repo-combo'), {
     placeholder: 'Type to search repositories…',
     emptyText: 'No repositories found',
-    loadOptions: async (search) => {
-      const repos = await api(`/repositories${searchSuffix(search)}`);
+    loadOptions: async (search, signal) => {
+      const repos = await api(`/repositories${searchSuffix(search)}`, { signal });
       return repos.map((r) => ({ value: r.id, label: r.name, data: r }));
     },
     onSelect: (option) => {
-      hideConfirmIfShown();
-      errEl.textContent = '';
       repo = option;
       [baseCombo, featCombo, prCombo].forEach((c) => {
         c.reset();
         c.setDisabled(!option);
       });
-      launchBtn.disabled = !option;
       if (option?.data?.defaultBranch) {
         baseCombo.setSelected({ value: option.data.defaultBranch, label: option.data.defaultBranch });
       }
+      resetPreview();
     }
   });
 
@@ -429,38 +495,40 @@ async function renderNewReview() {
     placeholder: 'Type to search branches…',
     emptyText: 'No branches found',
     loadOptions: branchLoader,
-    onSelect: hideConfirmIfShown
+    onSelect: resetPreview
   });
 
   const featCombo = createCombobox(document.getElementById('feature-combo'), {
     placeholder: 'Type to search branches…',
     emptyText: 'No branches found',
     loadOptions: branchLoader,
-    onSelect: hideConfirmIfShown
+    onSelect: resetPreview
   });
 
   const prCombo = createCombobox(document.getElementById('pr-combo'), {
     placeholder: 'Type to search by number, title or branch…',
     emptyText: 'No open PRs / MRs found',
-    loadOptions: async (search) => {
-      if (!repo) return [];
+    loadOptions: async (search, signal) => {
+      const target = repo;
+      if (!target) return [];
       const prs = await api(
-        `/repositories/${encodeURIComponent(repo.value)}/pull-requests${searchSuffix(search)}`
+        `/repositories/${encodeURIComponent(target.value)}/pull-requests${searchSuffix(search)}`, { signal }
       );
       return prs.map((p) => ({
         value: p.number,
-        label: `#${p.number} — ${p.title} (${p.sourceBranch} → ${p.targetBranch})`,
+        label: `#${p.number} — ${p.title} (${sourceBranchLabel(p, target)} → ${p.targetBranch})`,
         data: p
       }));
     },
-    onSelect: hideConfirmIfShown
+    onSelect: resetPreview
   });
 
   [baseCombo, featCombo, prCombo].forEach((c) => c.setDisabled(true));
 
   function setMode(m) {
+    if (m === mode) return;
     mode = m;
-    hideConfirmIfShown();
+    resetPreview();
     document.getElementById('mode-branches').classList.toggle('active', m === 'branches');
     document.getElementById('mode-pr').classList.toggle('active', m === 'pr');
     document.getElementById('branches-form').style.display = m === 'branches' ? '' : 'none';
@@ -469,75 +537,104 @@ async function renderNewReview() {
   document.getElementById('mode-branches').addEventListener('click', () => setMode('branches'));
   document.getElementById('mode-pr').addEventListener('click', () => setMode('pr'));
 
-  const confirmBox = document.getElementById('confirm-box');
-  const confirmText = document.getElementById('confirm-text');
-  let pendingBody = null;
-
-  function hideConfirm() {
-    pendingBody = null;
-    confirmBox.style.display = 'none';
-    launchBtn.disabled = !repo;
+  function selection() {
+    if (!repo) return null;
+    const repositoryId = repo.value;
+    if (mode === 'pr') {
+      const prNumber = prCombo.getSelected()?.value;
+      return prNumber ? { repositoryId, mode, prNumber } : null;
+    }
+    const baseBranch = baseCombo.getSelected()?.value;
+    const featureBranch = featCombo.getSelected()?.value;
+    if (!baseBranch || !featureBranch) return null;
+    if (baseBranch === featureBranch) {
+      errEl.textContent = 'Select two different branches.';
+      return null;
+    }
+    return { repositoryId, mode, baseBranch, featureBranch };
   }
 
-  // Step 1: validate the selection and show the merge warning
-  launchBtn.addEventListener('click', () => {
+  function resetPreview() {
+    previewRequest?.abort();
+    previewRequest = null;
+    pendingBody = null;
+    preview.hidden = true;
+    preview.replaceChildren();
+    confirmBox.style.display = 'none';
     errEl.textContent = '';
-    if (!repo) {
-      errEl.textContent = 'Select a repository';
-      return;
-    }
-    const body = {
-      repositoryId: repo.value,
-      mode
-    };
+    stopBtn.hidden = true;
+    previewBtn.textContent = 'Preview diff';
+    previewBtn.disabled = !selection();
+  }
 
-    let base;
-    let feature;
-    if (mode === 'branches') {
-      const b = baseCombo.getSelected();
-      const f = featCombo.getSelected();
-      if (!b || !f) {
-        errEl.textContent = 'Select both base and feature branches';
-        return;
-      }
-      base = b.value;
-      feature = f.value;
-      body.baseBranch = base;
-      body.featureBranch = feature;
-    } else {
-      const p = prCombo.getSelected();
-      if (!p) {
-        errEl.textContent = 'No PR/MR selected';
-        return;
-      }
-      body.prNumber = p.value;
-      base = p.data.targetBranch;
-      feature = p.data.sourceBranch;
-    }
+  signal.addEventListener('abort', () => previewRequest?.abort(), { once: true });
+  stopBtn.addEventListener('click', resetPreview);
+  document.getElementById('cancel-launch-btn').addEventListener('click', resetPreview);
 
-    pendingBody = body;
-    confirmText.innerHTML =
-      `Reviews must be launched only when the base branch ` +
-      `<strong>${esc(base)}</strong> is already merged into the feature branch ` +
-      `<strong>${esc(feature)}</strong>.`;
-    confirmBox.style.display = '';
-    launchBtn.disabled = true;
-    confirmBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  previewBtn.addEventListener('click', async () => {
+    const body = selection();
+    if (!body || previewRequest || form.disabled) return;
+    resetPreview();
+    previewRequest = new AbortController();
+    const requestSignal = previewRequest.signal;
+    previewBtn.disabled = true;
+    previewBtn.textContent = 'Loading diff…';
+    stopBtn.hidden = false;
+    try {
+      const diff = await api('/reviews/preview', {
+        method: 'POST', body: JSON.stringify(body), signal: requestSignal
+      });
+      if (requestSignal.aborted) return;
+      if (!diff.baseSha || !diff.headSha || !Number.isInteger(diff.fileCount)) {
+        throw new Error('Incomplete diff preview. Please try again.');
+      }
+      const feature = sourceBranchLabel({
+        sourceRepository: diff.sourceRepository, sourceBranch: diff.featureBranch
+      }, repo);
+      preview.innerHTML = renderDiffPreview(diff, feature);
+      preview.hidden = false;
+      if (diff.fileCount > 0) {
+        pendingBody = {
+          ...body, previewBaseSha: diff.baseSha, previewHeadSha: diff.headSha,
+          requestId: reviewRequestId()
+        };
+        confirmText.innerHTML = `Confirm that <strong>${esc(diff.baseBranch)}</strong> has already
+          been merged into <strong>${esc(feature)}</strong>.`;
+        confirmBox.style.display = '';
+      }
+      previewRequest = null;
+      previewBtn.disabled = false;
+      previewBtn.textContent = 'Refresh diff';
+      stopBtn.hidden = true;
+      preview.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) {
+      if (requestSignal.aborted) return;
+      resetPreview();
+      errEl.textContent = err.message;
+    }
   });
 
-  document.getElementById('cancel-launch-btn').addEventListener('click', hideConfirm);
-
-  // Step 2: launch only after explicit confirmation
-  document.getElementById('confirm-launch-btn').addEventListener('click', async () => {
-    if (!pendingBody) return;
+  // Keep the preview's request ID on a retry if the launch response was lost.
+  confirmBtn.addEventListener('click', async () => {
+    if (!pendingBody || form.disabled) return;
+    form.disabled = true;
+    confirmBtn.textContent = 'Launching…';
     errEl.textContent = '';
     const body = { ...pendingBody, baseMergedConfirmed: true };
     try {
-      const job = await api('/reviews', { method: 'POST', body: JSON.stringify(body) });
-      navigate(`#/review/${job.id}`);
+      const job = await api('/reviews', { method: 'POST', body: JSON.stringify(body), signal });
+      if (!job.id) throw new Error('No review ID received. Please retry the launch.');
+      if (!signal.aborted) navigate(`#/review/${job.id}`);
     } catch (err) {
-      errEl.textContent = err.message;
-      hideConfirm();
+      if (signal.aborted) return;
+      form.disabled = false;
+      confirmBtn.textContent = 'I confirm — launch review';
+      if (err.status === 409) {
+        resetPreview();
+        errEl.textContent = `${err.message} Preview the latest diff before launching.`;
+      } else {
+        errEl.textContent = err.message;
+      }
     }
   });
 }
@@ -609,16 +706,24 @@ function buildSuggestionsText(suggestions) {
     .join('\n\n');
 }
 
-/** Git-style rendering of a unified diff; metadata lines are stripped. */
-function renderDiffHtml(diff) {
-  const lines = diffContentLines(diff)
-    .map((line) => {
-      let cls = '';
-      if (line.startsWith('+')) cls = 'add';
-      else if (line.startsWith('-')) cls = 'del';
-      return `<span class="diff-line ${cls}">${esc(line) || ' '}</span>`;
-    });
-  return `<pre class="code diff">${lines.join('')}</pre>`;
+/** Full Git patches keep file and hunk headers. OCR suggestions show only code. */
+function renderDiffHtml(diff, showHeaders = false) {
+  const lines = showHeaders ? diff.replace(/\n$/, '').split('\n') : diffContentLines(diff);
+  let inHunk = !showHeaders;
+  const html = lines.map((line) => {
+    let cls = '';
+    if (showHeaders && line.startsWith('diff --git ')) {
+      cls = 'file';
+      inHunk = false;
+    } else if (showHeaders && line.startsWith('@@')) {
+      cls = 'hunk';
+      inHunk = true;
+    } else if (!inHunk) cls = 'muted';
+    else if (line.startsWith('+')) cls = 'add';
+    else if (line.startsWith('-')) cls = 'del';
+    return `<span class="diff-line ${cls}">${esc(line) || ' '}</span>`;
+  });
+  return `<pre class="code diff"${showHeaders ? ' tabindex="0"' : ''}>${html.join('')}</pre>`;
 }
 
 function renderFindings(findings, diffByFinding) {
@@ -674,12 +779,15 @@ async function copyToClipboard(text) {
 
 async function renderReviewDetails(id) {
   const app = document.getElementById('app');
+  const { signal } = state.page;
 
   async function load() {
     let job;
     try {
-      job = await api(`/reviews/${id}`);
+      job = await api(`/reviews/${id}`, { signal });
+      if (signal.aborted) return;
     } catch (err) {
+      if (signal.aborted) return;
       app.innerHTML = layout('dashboard', `<h1>Review #${esc(id)}</h1><div class="panel error-msg">${esc(err.message)}</div>`);
       bindLogout();
       return;
@@ -722,7 +830,11 @@ async function renderReviewDetails(id) {
            <div class="k">Repository</div><div>${esc(job.repository_name)}</div>
            <div class="k">Mode</div><div>${job.mode === 'pr' ? `PR/MR #${job.pr_number}${job.pr_title ? ` — ${esc(job.pr_title)}` : ''}` : 'Branch comparison'}</div>
            <div class="k">Base branch</div><div>${esc(job.base_branch)}</div>
+           ${job.base_sha ? `<div class="k">Base SHA</div><code class="commit-sha">${esc(job.base_sha)}</code>` : ''}
+           ${job.source_repository && job.source_repository !== job.repository_name
+             ? `<div class="k">Source repository</div><div>${esc(job.source_repository)}</div>` : ''}
            <div class="k">Feature branch</div><div>${esc(job.feature_branch)}</div>
+           ${job.head_sha ? `<div class="k">Head SHA</div><code class="commit-sha">${esc(job.head_sha)}</code>` : ''}
            <div class="k">Requested by</div><div>${esc(job.user_email)}</div>
            <div class="k">Created</div><div>${fmtDate(job.created_at)}</div>
            <div class="k">Started</div><div>${fmtDate(job.started_at)}</div>
@@ -765,10 +877,10 @@ async function renderReviewDetails(id) {
 
     document.getElementById('cancel-btn')?.addEventListener('click', async () => {
       try {
-        await api(`/reviews/${id}/cancel`, { method: 'POST' });
-        load();
+        await api(`/reviews/${id}/cancel`, { method: 'POST', signal });
+        if (!signal.aborted) load();
       } catch (err) {
-        alert(err.message);
+        if (!signal.aborted) alert(err.message);
       }
     });
 
@@ -782,15 +894,17 @@ async function renderReviewDetails(id) {
 
 async function renderAdmin() {
   const app = document.getElementById('app');
+  const { signal } = state.page;
   app.innerHTML = layout('admin', '<h1>Administration</h1><div class="muted">Loading…</div>');
   bindLogout();
 
   try {
     const [users, repos, settings] = await Promise.all([
-      api('/admin/users'),
-      api('/admin/repositories'),
-      api('/admin/settings')
+      api('/admin/users', { signal }),
+      api('/admin/repositories', { signal }),
+      api('/admin/settings', { signal })
     ]);
+    if (signal.aborted) return;
 
     app.innerHTML = layout(
       'admin',
@@ -943,6 +1057,7 @@ async function renderAdmin() {
       })
     );
   } catch (err) {
+    if (signal.aborted) return;
     app.innerHTML = layout('admin', `<h1>Administration</h1><div class="panel error-msg">${esc(err.message)}</div>`);
     bindLogout();
   }
@@ -952,6 +1067,9 @@ async function renderAdmin() {
 
 async function render() {
   clearTimeout(state.pollTimer);
+  state.page?.abort();
+  state.page = new AbortController();
+  const { signal } = state.page;
 
   if (!state.user) {
     try {
@@ -961,6 +1079,7 @@ async function render() {
     }
   }
 
+  if (signal.aborted) return;
   const hash = location.hash || '#/';
 
   if (!state.user) {
@@ -969,6 +1088,7 @@ async function render() {
   }
 
   await loadVersions();
+  if (signal.aborted) return;
 
   if (hash === '#/login') {
     navigate('#/');

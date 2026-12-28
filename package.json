@@ -1,11 +1,12 @@
 {
   "name": "ocr-portal",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "AI Review Hub - self-hosted portal for AI code reviews powered by Alibaba Open Code Review",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
+    "test": "node --test",
     "dev": "node --watch src/server.js",
     "docker:rebuild": "docker compose up -d --build --force-recreate"
   },

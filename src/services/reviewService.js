@@ -5,6 +5,7 @@ const { REVIEWS_PAGE_SIZE } = require('../constants');
 
 const JOB_LIST_SELECT = `
   SELECT j.id, j.mode, j.base_branch, j.feature_branch, j.pr_number, j.pr_title,
+         j.base_sha, j.head_sha, j.source_repository,
          j.status, j.created_at, j.started_at, j.finished_at, j.duration_seconds,
          r.name AS repository_name, u.email AS user_email,
          res.total_tokens
@@ -37,13 +38,31 @@ async function upsertRepository(provider, externalId, name) {
   return rows[0];
 }
 
-async function createJob({ repositoryId, userId, mode, baseBranch, featureBranch, prNumber, prTitle }) {
+async function createJob({
+  repositoryId, userId, mode, baseBranch, featureBranch, prNumber, prTitle,
+  baseSha, headSha, sourceRepository, requestId, log
+}) {
   const { rows } = await pool.query(
     `INSERT INTO review_jobs
-       (repository_id, user_id, mode, base_branch, feature_branch, pr_number, pr_title)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
+       (repository_id, user_id, mode, base_branch, feature_branch, pr_number, pr_title,
+        base_sha, head_sha, source_repository, request_id, logs)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+     ON CONFLICT (user_id, request_id) DO NOTHING
      RETURNING *`,
-    [repositoryId, userId, mode, baseBranch, featureBranch, prNumber || null, prTitle || null]
+    [
+      repositoryId, userId, mode, baseBranch, featureBranch, prNumber || null, prTitle || null,
+      baseSha, headSha, sourceRepository, requestId, `[${new Date().toISOString()}] ${log}\n`
+    ]
+  );
+  return rows[0];
+}
+
+async function getRequestedJob(userId, requestId) {
+  const { rows } = await pool.query(
+    `SELECT j.*, r.external_id AS repository_external_id
+       FROM review_jobs j JOIN repositories r ON j.repository_id = r.id
+      WHERE j.user_id = $1 AND j.request_id = $2`,
+    [userId, requestId]
   );
   return rows[0];
 }
@@ -99,64 +118,102 @@ async function getResult(jobId) {
   return rows[0] || null;
 }
 
-/**
- * Move a job to a new status only if it is currently in one of `from`.
- * Returns false when it is not, e.g. it was cancelled in the meantime.
- */
-async function transition(jobId, from, status, extra = {}) {
-  const sets = ['status = $2'];
-  const params = [jobId, status, from];
-  let i = 4;
-  for (const [col, val] of Object.entries(extra)) {
-    sets.push(`${col} = $${i++}`);
-    params.push(val);
-  }
-  const { rowCount } = await pool.query(
-    `UPDATE review_jobs SET ${sets.join(', ')} WHERE id = $1 AND status = ANY($3)`,
-    params
+// PostgreSQL is the source of truth. A lost Redis message or an expired worker
+// lease makes a job eligible again. The attempt number fences out late results.
+const AVAILABLE = "(status = 'pending' OR (status = 'running' AND (lease_until IS NULL OR lease_until <= now())))";
+const LEASE = "now() + interval '90 seconds'";
+
+async function dispatchableIds() {
+  const { rows } = await pool.query(
+    `SELECT id FROM review_jobs WHERE ${AVAILABLE} ORDER BY id`
   );
-  return rowCount > 0;
+  return rows.map(({ id }) => id);
 }
 
-async function saveResult({
-  jobId,
-  ocrOutputJson,
-  suggestionsJson,
-  tokenUsage,
-  rawStdout,
-  rawStderr,
-  exitCode,
-  summary
-}) {
-  await pool.query(
-    `INSERT INTO review_results
+async function claimJob(jobId) {
+  const { rows } = await pool.query(
+    `UPDATE review_jobs SET status = 'running', started_at = now(),
+            attempt = attempt + 1, lease_until = ${LEASE}
+      WHERE id = $1 AND ${AVAILABLE} RETURNING attempt`,
+    [jobId]
+  );
+  return rows[0]?.attempt;
+}
+
+async function renewLease(jobId, attempt) {
+  const { rowCount } = await pool.query(
+    `UPDATE review_jobs SET lease_until = ${LEASE}
+      WHERE id = $1 AND attempt = $2 AND status = 'running'`,
+    [jobId, attempt]
+  );
+  return rowCount === 1;
+}
+
+// A pre-005 review resolves moving refs once. Keep them pinned on redelivery.
+async function pinLegacyJob(jobId, attempt, baseSha, headSha) {
+  const { rowCount } = await pool.query(
+    `UPDATE review_jobs SET base_sha = $3, head_sha = $4
+      WHERE id = $1 AND attempt = $2 AND status = 'running'
+        AND base_sha IS NULL AND head_sha IS NULL`,
+    [jobId, attempt, baseSha, headSha]
+  );
+  return rowCount === 1;
+}
+
+const FINISHED = `finished_at = now(), lease_until = NULL,
+  duration_seconds = round(extract(epoch FROM now() - started_at))`;
+
+async function cancelJob(jobId, email) {
+  const { rowCount } = await pool.query(
+    `UPDATE review_jobs SET status = 'cancelled', ${FINISHED}, logs = logs || $2
+      WHERE id = $1 AND status IN ('pending', 'running')`,
+    [jobId, `[${new Date().toISOString()}] Review cancelled by ${email}\n`]
+  );
+  return rowCount === 1;
+}
+
+// Commit the result and status in one statement. Cancellation or a newer
+// attempt wins the race if it has already changed the row.
+async function finishJob(jobId, attempt, error, result) {
+  const update = `UPDATE review_jobs SET status = $3, error = $4, ${FINISHED}
+                   WHERE id = $1 AND attempt = $2 AND status = 'running' RETURNING id`;
+  const params = [jobId, attempt, error ? 'failed' : 'completed', error];
+  if (!result) return (await pool.query(update, params)).rowCount === 1;
+
+  const { ocrOutputJson, suggestionsJson, tokenUsage, rawStdout, rawStderr, exitCode, summary } = result;
+  const { rowCount } = await pool.query(
+    `WITH finished AS (${update})
+     INSERT INTO review_results
        (review_job_id, ocr_output_json, suggestions_json,
         input_tokens, output_tokens, total_tokens,
         raw_stdout, raw_stderr, exit_code, summary)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+     SELECT id, $5, $6, $7, $8, $9, $10, $11, $12, $13 FROM finished`,
     [
-      jobId,
+      ...params,
       ocrOutputJson ? JSON.stringify(ocrOutputJson) : null,
       suggestionsJson ? JSON.stringify(suggestionsJson) : null,
       tokenUsage?.inputTokens ?? null,
       tokenUsage?.outputTokens ?? null,
       tokenUsage?.totalTokens ?? null,
-      rawStdout,
-      rawStderr,
-      exitCode,
-      summary
+      rawStdout, rawStderr, exitCode, summary
     ]
   );
+  return rowCount === 1;
 }
 
 module.exports = {
   appendLog,
   upsertRepository,
   createJob,
+  getRequestedJob,
   getJob,
   listJobs,
   getJobStats,
   getResult,
-  transition,
-  saveResult
+  dispatchableIds,
+  claimJob,
+  renewLease,
+  pinLegacyJob,
+  cancelJob,
+  finishJob
 };
