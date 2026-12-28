@@ -13,7 +13,7 @@ OR
 
 - Select a Merge Request / Pull Request
 
-Then launch an AI code review using Alibaba Open Code Review (OCR).
+Then choose the LLM provider and launch a review using Alibaba Open Code Review (OCR).
 
 The application is deployed as a Docker container.
 
@@ -292,21 +292,32 @@ If suggestion parsing or diff generation fails, the UI falls back to
 the raw OCR output. Diff generation failures must never fail the
 review job.
 
-Diffs must NOT be included in Slack notifications. Slack messages
-remain short: review status, repository, branches, duration and the
-review URL only.
+Keep diffs out of Slack notifications. Include the provider and model
+recorded on the review when known.
 
 ---
 
 # LLM Configuration
 
-Configuration through environment variables:
+Each provider has one server-configured model. The portal supports Anthropic
+Messages and OpenAI Chat Completions through OCR 1.3.1.
 
-env OCR_LLM_URL= OCR_LLM_TOKEN= OCR_LLM_MODEL= OCR_USE_ANTHROPIC= OCR_LLM_AUTH_HEADER=
+| Provider | API key | Model | Optional endpoint |
+| --- | --- | --- | --- |
+| Anthropic | `LLM_ANTHROPIC_API_KEY` | `LLM_ANTHROPIC_MODEL` | `LLM_ANTHROPIC_URL` |
+| OpenAI | `LLM_OPENAI_API_KEY` | `LLM_OPENAI_MODEL` | `LLM_OPENAI_URL` |
 
-Example:
+Offer providers with a key, a single model and a valid endpoint. Use the
+user's last launched provider, then `LLM_DEFAULT_PROVIDER`, then the first
+available provider. Keep the legacy OCR settings as a unit for a provider
+without new settings.
 
-env OCR_LLM_URL=https://api.anthropic.com/v1/messages OCR_LLM_TOKEN=... OCR_LLM_MODEL=claude-opus-4-6 OCR_USE_ANTHROPIC=true OCR_LLM_AUTH_HEADER=x-api-key
+Save the provider preference and create the job in one transaction. Replays
+and failed launches leave preferences unchanged. Pin the provider and model
+on the job. Fetch credentials at execution time and pass only that provider's
+settings to OCR. A disabled provider must fail its existing jobs. Preserve
+unknown historical values and pin the system default for pre-007 jobs at
+their first execution.
 
 ---
 
@@ -394,6 +405,7 @@ Store:
 
 - repository
 - branch names, source repository and pinned commit SHAs when available
+- LLM provider and model pinned at launch
 - pull request information
 - OCR output (raw)
 - parsed suggestions with generated diffs
@@ -416,7 +428,7 @@ json { "repository": "backend-api", "baseBranch": "main", "featureBranch": "feat
 
 ## users
 
-text id email password_hash role created_at
+text id email password_hash role preferred_llm_provider created_at
 
 ## repositories
 
@@ -424,7 +436,7 @@ text id name provider external_id created_at
 
 ## review_jobs
 
-text id repository_id user_id status base_sha head_sha source_repository request_id attempt lease_until created_at started_at finished_at
+text id repository_id user_id status base_sha head_sha source_repository llm_provider llm_model request_id attempt lease_until created_at started_at finished_at
 
 ## review_results
 
@@ -448,6 +460,11 @@ server-side filtering (case-insensitive substring match):
 http GET /api/repositories?search=backend GET /api/repositories/:id/branches?search=feature/login GET /api/repositories/:id/pull-requests?search=login
 
 ## Reviews
+
+Authenticated `GET /api/llm-providers` returns `providers` (ID, name, model),
+`defaultProvider` and `selectedProvider`. On launch, the optional `llmProvider`
+selects a configured provider. The optional `expectedLlmModel` guards against
+configuration changes with HTTP 409. Only the server sets the model and credentials.
 
 http POST /api/reviews/preview POST /api/reviews GET /api/reviews GET /api/reviews/:id POST /api/reviews/:id/cancel
 
@@ -510,7 +527,7 @@ and who started each of them.
 Displays:
 
 - review statistics (counts across all reviews, not only the current page)
-- paginated reviews list (including total token usage per review)
+- paginated reviews list with the saved provider, model and total token usage
 
 The reviews table must not load every review at once. Use server-side
 pagination with page controls (previous / next and current page indicator).
@@ -523,8 +540,13 @@ Allows selecting:
 - repository
 - branch mode
 - PR/MR mode
+- review provider with the model in parentheses
 
 and previewing the changes before confirming the launch.
+
+Switching providers preserves the Git preview and changes the launch UUID.
+Show the selected provider and model again at confirmation. If no provider
+is configured, allow previews and disable launching.
 
 Repository, branch and PR/MR selectors are searchable comboboxes:
 the user types a query and matching items are loaded from the server
@@ -535,6 +557,7 @@ the user types a query and matching items are loaded from the server
 Displays:
 
 - status
+- provider and model recorded at launch, when available
 - base and head SHAs when recorded, plus the source repository for forks
 - logs
 - OCR output (suggestions rendered as git-style diffs, raw output as
@@ -550,7 +573,7 @@ Displays:
 
 - users
 - repositories
-- provider settings
+- read-only Git and LLM settings including key availability and default provider
 
 User management:
 

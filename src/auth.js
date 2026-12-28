@@ -14,7 +14,7 @@ async function loadSession(req, res, next) {
   if (!token) return next();
   try {
     const { rows } = await pool.query(
-      `SELECT u.id, u.email, u.role
+      `SELECT u.id, u.email, u.role, u.preferred_llm_provider
          FROM sessions s
          JOIN users u ON u.id = s.user_id
         WHERE s.token = $1 AND s.expires_at > now()`,

@@ -1,23 +1,40 @@
 'use strict';
 
 const config = require('../config');
-const { ocrEnv } = require('./ocrEnv');
+const { withOcrEnv } = require('./ocrEnv');
 const { runProcess } = require('./processRunner');
+
+// A credential echoed by the CLI can span two stderr chunks. Keep a bounded
+// line prefix with enough lookahead to redact before trimming the log entry.
+function progressLogger(onLog, redact, keyLength) {
+  let pending = '';
+  return (chunk) => {
+    const text = pending + chunk;
+    const end = Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r')) + 1;
+    pending = text.slice(end, end + 2000 + keyLength);
+    if (!end) return;
+    const line = redact(text.slice(0, end)).trim();
+    if (line) onLog(`[ocr] ${line.slice(0, 2000)}`);
+  };
+}
 
 /**
  * OcrRunner isolates all interaction with the Alibaba Open Code Review CLI.
  * It is the only review engine in the MVP; no plugin system exists yet.
  *
- * LLM configuration (OCR_LLM_URL, OCR_LLM_TOKEN, OCR_LLM_MODEL,
- * OCR_USE_ANTHROPIC, OCR_LLM_AUTH_HEADER) is passed through environment
- * variables only and never persisted.
+ * The worker resolves the selected model and API key for each invocation.
  */
 class OcrRunner {
   /**
    * Run `ocr review --from <base SHA> --to <head SHA> --format json`
    * inside the repository directory.
    */
-  async run({ cwd, baseSha, headSha, signal, onLog = () => {} }) {
+  async run({ cwd, baseSha, headSha, llm, signal, onLog = () => {} }) {
+    if (!['anthropic', 'openai'].includes(llm?.id) || !llm.model || !llm.url || !llm.apiKey) {
+      throw new Error('Missing or invalid review model configuration');
+    }
+    const redact = (text) => text.replaceAll(llm.apiKey, '[REDACTED]');
+    const onStderr = progressLogger(onLog, redact, llm.apiKey.length);
     const args = [
       'review',
       '--from', baseSha,
@@ -29,25 +46,19 @@ class OcrRunner {
 
     let result;
     try {
-      result = await runProcess('ocr', args, {
-        cwd,
-        env: ocrEnv(),
-        timeoutMs: config.timeouts.ocrMs,
-        signal,
-        onStderr: (text) => {
-          const line = text.trim();
-          if (line) onLog(`[ocr] ${line.slice(0, 2000)}`);
-        }
-      });
+      result = await withOcrEnv(llm, (env) => runProcess('ocr', args, {
+        cwd, env, timeoutMs: config.timeouts.ocrMs, signal, onStderr
+      }));
+      onStderr('\n'); // Flush any unterminated final line.
     } catch (err) {
-      throw new Error(`Failed to start OCR CLI: ${err.message}`);
+      throw new Error(`Failed to start OCR CLI: ${redact(err.message)}`);
     }
 
     onLog(
       `OCR finished with exit code ${result.exitCode}` +
         `${result.signal ? ` (signal ${result.signal})` : ''}`
     );
-    return result;
+    return { ...result, stdout: redact(result.stdout), stderr: redact(result.stderr) };
   }
 
   /**

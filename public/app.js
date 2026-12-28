@@ -15,7 +15,9 @@ async function api(path, options = {}) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status });
+    throw Object.assign(new Error(data.error || `Request failed (${res.status})`), {
+      status: res.status, code: data.code
+    });
   }
   return data;
 }
@@ -41,6 +43,19 @@ function fmtTokens(input, output, total) {
   if (output != null) parts.push(`${n(output)} out`);
   if (total != null) parts.push(`${n(total)} total`);
   return parts.join(' / ');
+}
+
+function providerLabel({ name, model }) {
+  return `${name} (${model})`;
+}
+
+// Historical reviews keep their original model even when a provider is reconfigured.
+function renderJobProvider({ llm_provider: id, llm_model: model }, compact = false) {
+  if (!id || !model) return '—';
+  const name = id === 'anthropic' ? 'Anthropic' : id === 'openai' ? 'OpenAI' : id;
+  return compact
+    ? `${esc(name)}<div class="muted provider-model">${esc(model)}</div>`
+    : esc(providerLabel({ name, model }));
 }
 
 function badge(status) {
@@ -176,6 +191,7 @@ async function renderDashboard(page = state.dashboardPage || 1) {
             : `${esc(j.base_branch)} → ${esc(j.feature_branch)}`
         }</td>
         <td>${badge(j.status)}</td>
+        <td>${renderJobProvider(j, true)}</td>
         <td>${esc(j.user_email)}</td>
         <td>${fmtDate(j.created_at)}</td>
         <td>${j.duration_seconds != null ? j.duration_seconds + 's' : '—'}</td>
@@ -206,10 +222,12 @@ async function renderDashboard(page = state.dashboardPage || 1) {
        <h2 style="margin-top:0">Reviews</h2>
        ${
          data.total
-           ? `<table>
-                <thead><tr><th>ID</th><th>Repository</th><th>Diff</th><th>Status</th><th>User</th><th>Created</th><th>Duration</th><th>Tokens</th></tr></thead>
-                <tbody>${rows}</tbody>
-              </table>
+           ? `<div class="reviews-table">
+                <table>
+                  <thead><tr><th>ID</th><th>Repository</th><th>Diff</th><th>Status</th><th>Provider</th><th>User</th><th>Created</th><th>Duration</th><th>Tokens</th></tr></thead>
+                  <tbody>${rows}</tbody>
+                </table>
+              </div>
               ${pagination}`
            : '<div class="empty">No reviews yet. Create your first one!</div>'
        }
@@ -427,6 +445,12 @@ async function renderNewReview() {
          <div id="pr-combo"></div>
        </div>
 
+       <label for="llm-provider">Review provider</label>
+       <select id="llm-provider" aria-describedby="provider-notice" disabled>
+         <option value="">Loading providers…</option>
+       </select>
+       <p id="provider-notice" class="preview-warning" role="status" hidden></p>
+
        <div class="btn-row">
          <button id="preview-btn" disabled>Preview diff</button>
          <button id="stop-preview-btn" class="secondary" hidden>Cancel</button>
@@ -435,10 +459,11 @@ async function renderNewReview() {
        <section id="diff-preview" aria-label="Diff preview" hidden></section>
        <div id="confirm-box" class="confirm-box" style="display:none">
          <div class="confirm-title">Before you launch</div>
+         <p id="confirm-provider"></p>
          <p id="confirm-text"></p>
          <p>Otherwise, unrelated changes may affect the review.</p>
          <div class="btn-row">
-           <button id="confirm-launch-btn">I confirm — launch review</button>
+           <button id="confirm-launch-btn" disabled>I confirm — launch review</button>
            <button class="secondary" id="cancel-launch-btn">Cancel</button>
          </div>
        </div>
@@ -450,9 +475,13 @@ async function renderNewReview() {
 
   let mode = 'pr';
   let repo = null;
+  let providers = [];
   let previewRequest = null;
   let pendingBody = null;
   const form = document.getElementById('review-form');
+  const providerSelect = document.getElementById('llm-provider');
+  const providerNotice = document.getElementById('provider-notice');
+  const confirmProvider = document.getElementById('confirm-provider');
   const previewBtn = document.getElementById('preview-btn');
   const stopBtn = document.getElementById('stop-preview-btn');
   const preview = document.getElementById('diff-preview');
@@ -460,6 +489,31 @@ async function renderNewReview() {
   const confirmText = document.getElementById('confirm-text');
   const confirmBtn = document.getElementById('confirm-launch-btn');
   const errEl = document.getElementById('new-error');
+
+  // Changing only the provider reuses the Git preview but starts a distinct launch.
+  function updateProvider() {
+    const provider = providers.find((p) => p.id === providerSelect.value);
+    confirmBtn.disabled = !pendingBody || !provider;
+    confirmProvider.textContent = provider
+      ? `Review with ${providerLabel(provider)}`
+      : providerNotice.textContent || 'Loading providers…';
+    if (!provider || !pendingBody || pendingBody.llmProvider === provider.id) return;
+    errEl.textContent = '';
+    pendingBody = {
+      ...pendingBody, llmProvider: provider.id, expectedLlmModel: provider.model,
+      requestId: reviewRequestId()
+    };
+  }
+  providerSelect.addEventListener('change', updateProvider);
+
+  function disableProviders(message) {
+    providers = [];
+    providerSelect.disabled = true;
+    providerSelect.innerHTML = '<option value="">No providers available</option>';
+    providerNotice.hidden = false;
+    providerNotice.textContent = message;
+    updateProvider();
+  }
 
   const searchSuffix = (search) => (search ? `?search=${encodeURIComponent(search)}` : '');
 
@@ -561,6 +615,7 @@ async function renderNewReview() {
     preview.hidden = true;
     preview.replaceChildren();
     confirmBox.style.display = 'none';
+    confirmBtn.disabled = true;
     errEl.textContent = '';
     stopBtn.hidden = true;
     previewBtn.textContent = 'Preview diff';
@@ -594,10 +649,8 @@ async function renderNewReview() {
       preview.innerHTML = renderDiffPreview(diff, feature);
       preview.hidden = false;
       if (diff.fileCount > 0) {
-        pendingBody = {
-          ...body, previewBaseSha: diff.baseSha, previewHeadSha: diff.headSha,
-          requestId: reviewRequestId()
-        };
+        pendingBody = { ...body, previewBaseSha: diff.baseSha, previewHeadSha: diff.headSha };
+        updateProvider();
         confirmText.innerHTML = `Confirm that <strong>${esc(diff.baseBranch)}</strong> has already
           been merged into <strong>${esc(feature)}</strong>.`;
         confirmBox.style.display = '';
@@ -616,7 +669,7 @@ async function renderNewReview() {
 
   // Keep the preview's request ID on a retry if the launch response was lost.
   confirmBtn.addEventListener('click', async () => {
-    if (!pendingBody || form.disabled) return;
+    if (!pendingBody?.llmProvider || form.disabled || confirmBtn.disabled) return;
     form.disabled = true;
     confirmBtn.textContent = 'Launching…';
     errEl.textContent = '';
@@ -629,7 +682,9 @@ async function renderNewReview() {
       if (signal.aborted) return;
       form.disabled = false;
       confirmBtn.textContent = 'I confirm — launch review';
-      if (err.status === 409) {
+      if (err.status === 409 && err.code === 'LLM_PROVIDER_CHANGED') {
+        disableProviders('Review provider settings changed. Reload this page before launching a review.');
+      } else if (err.status === 409) {
         resetPreview();
         errEl.textContent = `${err.message} Preview the latest diff before launching.`;
       } else {
@@ -637,6 +692,30 @@ async function renderNewReview() {
       }
     }
   });
+
+  // A slow or unavailable provider list must not block diff previews.
+  try {
+    const data = await api('/llm-providers', { signal, cache: 'no-store' });
+    if (signal.aborted) return;
+    if (!data.providers?.length) {
+      disableProviders('You can preview diffs. Ask an administrator to configure a provider to launch reviews.');
+      return;
+    }
+    providers = data.providers;
+    providerSelect.innerHTML = providers
+      .map((p) => `<option value="${esc(p.id)}">${esc(providerLabel(p))}</option>`)
+      .join('');
+    const selected = providers.find((p) => p.id === data.selectedProvider)
+      || providers.find((p) => p.id === data.defaultProvider)
+      || providers[0];
+    providerSelect.value = selected.id;
+    providerSelect.disabled = false;
+    updateProvider();
+  } catch (err) {
+    if (!signal.aborted) {
+      disableProviders('Could not load review providers. You can preview diffs or reload the page to try again.');
+    }
+  }
 }
 
 function extractFindings(parsed) {
@@ -828,6 +907,7 @@ async function renderReviewDetails(id) {
        <div class="panel">
          <div class="meta-grid">
            <div class="k">Repository</div><div>${esc(job.repository_name)}</div>
+           <div class="k">Review provider</div><div>${renderJobProvider(job)}</div>
            <div class="k">Mode</div><div>${job.mode === 'pr' ? `PR/MR #${job.pr_number}${job.pr_title ? ` — ${esc(job.pr_title)}` : ''}` : 'Branch comparison'}</div>
            <div class="k">Base branch</div><div>${esc(job.base_branch)}</div>
            ${job.base_sha ? `<div class="k">Base SHA</div><code class="commit-sha">${esc(job.base_sha)}</code>` : ''}
@@ -916,10 +996,20 @@ async function renderAdmin() {
            <div class="k">Git provider</div><div>${esc(settings.gitProvider)}</div>
            <div class="k">Git host</div><div>${esc(settings.gitHost)}</div>
            <div class="k">Git token</div><div>${settings.gitTokenConfigured ? 'configured' : '<span class="error-msg">not configured</span>'}</div>
-           <div class="k">LLM URL</div><div>${esc(settings.llmUrl || '—')}</div>
-           <div class="k">LLM model</div><div>${esc(settings.llmModel || '—')}</div>
-           <div class="k">LLM token</div><div>${settings.llmTokenConfigured ? 'configured' : '<span class="error-msg">not configured</span>'}</div>
          </div>
+         <h2>Review providers</h2>
+         <table>
+           <thead><tr><th>Provider</th><th>Model</th><th>API key</th><th>Default</th></tr></thead>
+           <tbody>
+             ${(settings.llmProviders || []).map((p) => `
+               <tr>
+                 <td>${esc(p.name)}${p.keyConfigured && !p.configured ? ' <span class="muted">(unavailable)</span>' : ''}</td>
+                 <td>${esc(p.model || '—')}</td>
+                 <td>${p.keyConfigured ? 'Configured' : '<span class="muted">Not configured</span>'}</td>
+                 <td>${p.id === settings.defaultLlmProvider ? 'Yes' : '—'}</td>
+               </tr>`).join('') || '<tr><td class="muted" colspan="4">No review providers configured.</td></tr>'}
+           </tbody>
+         </table>
        </div>
 
        <div class="panel">

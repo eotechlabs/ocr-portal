@@ -7,7 +7,9 @@ const { randomUUID } = require('node:crypto');
 
 Object.assign(process.env, {
   DATABASE_URL: 'postgresql://unused', GIT_PROVIDER: 'github', GIT_HOST: 'https://example.invalid',
-  GIT_TOKEN: '', SLACK_ENABLED: 'false'
+  GIT_TOKEN: '', SLACK_ENABLED: 'false', LLM_DEFAULT_PROVIDER: 'anthropic',
+  LLM_ANTHROPIC_API_KEY: 'test-claude', LLM_ANTHROPIC_MODEL: 'claude-opus-4-6',
+  LLM_OPENAI_API_KEY: 'test-gpt', LLM_OPENAI_MODEL: 'gpt-5.4'
 });
 const router = require('../src/routes/reviews');
 const { provider } = require('../src/providers');
@@ -86,16 +88,55 @@ test('a stale preview or incomplete provider response cannot launch OCR', async 
   assert.equal(saved.baseSha, baseSha);
   assert.equal(saved.headSha, headSha);
   assert.equal(saved.repositoryId, 9);
+  assert.equal(saved.llmProvider, 'anthropic');
+  assert.equal(saved.llmModel, 'claude-opus-4-6');
+  assert.doesNotMatch(JSON.stringify(saved), /test-claude|test-gpt/);
+});
+
+test('a provider choice cannot override model settings or silently change after confirmation', async (t) => {
+  const body = { ...pr, baseMergedConfirmed: true, llmProvider: 'openai' };
+  const request = t.mock.method(provider, 'request', () => assert.fail('Unexpected Git request'));
+  for (const patch of [
+    { llmProvider: null }, { llmProvider: 'other' }, { llmProvider: ['openai'] },
+    { llmProvider: 'constructor' }, { llmModel: 'custom' }, { expectedLlmModel: {} },
+    { llmUrl: 'https://other.invalid' }, { llmApiKey: 'secret' }
+  ]) {
+    assert.equal((await post('/', { ...body, ...patch })).status, 400);
+  }
+  const stale = await post('/', { ...body, expectedLlmModel: 'old-model' });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.data.code, 'LLM_PROVIDER_CHANGED');
+  const { LLM_OPENAI_API_KEY, LLM_ANTHROPIC_API_KEY } = process.env;
+  t.after(() => Object.assign(process.env, { LLM_OPENAI_API_KEY, LLM_ANTHROPIC_API_KEY }));
+  process.env.LLM_OPENAI_API_KEY = '';
+  assert.equal((await post('/', body)).status, 400);
+  assert.equal((await post('/', { ...body, expectedLlmModel: 'gpt-5.4' })).status, 409);
+  process.env.LLM_ANTHROPIC_API_KEY = '';
+  assert.equal((await post('/', { ...pr, baseMergedConfirmed: true })).status, 503);
+  assert.equal(request.mock.callCount(), 0);
 });
 
 test('a retry returns the saved launch even when the provider is offline', async (t) => {
   const body = { ...pr, requestId: randomUUID(), previewBaseSha: baseSha, previewHeadSha: headSha,
-    baseMergedConfirmed: true };
+    baseMergedConfirmed: true, llmProvider: 'openai', expectedLlmModel: 'old-model' };
   t.mock.method(provider, 'request', () => assert.fail('Do not re-resolve refs on a retry'));
   t.mock.method(reviews, 'getRequestedJob', async () => ({
     id: 3, mode: 'pr', repository_external_id: 'org/app', pr_number: 42,
-    base_sha: baseSha, head_sha: headSha
+    base_sha: baseSha, head_sha: headSha, llm_provider: 'openai', llm_model: 'old-model'
   }));
   assert.equal((await post('/', body)).data.id, 3);
   assert.equal((await post('/', { ...body, previewBaseSha: 'd'.repeat(40) })).status, 409);
+  assert.equal((await post('/', { ...body, llmProvider: 'anthropic' })).status, 409);
+  assert.equal((await post('/', { ...body, expectedLlmModel: 'gpt-5.4' })).status, 409);
+});
+
+test('Slack includes the original provider and model only when known', () => {
+  const slack = require('../src/services/slackNotifier');
+  const job = { id: 1, repository_name: 'org/app', base_branch: 'main', feature_branch: 'topic' };
+  assert.doesNotMatch(slack.buildMessage({ ...job, status: 'completed' }), /LLM/);
+  for (const status of ['completed', 'failed', 'cancelled']) {
+    const text = slack.buildMessage({ ...job, status, llm_provider: 'openai', llm_model: 'old-model' });
+    assert.match(text, /OpenAI \(old-model\)/);
+    assert.doesNotMatch(text, /test-claude|test-gpt/);
+  }
 });

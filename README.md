@@ -13,6 +13,7 @@ and stores statuses, logs and results in PostgreSQL.
 - GitHub / GitHub Enterprise / GitLab / self-hosted GitLab via env configuration
 - Repository, branch and PR/MR selection in the UI
 - Branch comparisons and PR/MR reviews, including forks, pinned to exact commits
+- Anthropic and OpenAI with one model per provider and a saved choice per user
 - Background review queue (Redis + BullMQ), OCR runs inside the app container
 - Repository cache in `/data/repos` (clone once, fetch afterwards)
 - Review history, live logs and OCR results in the UI
@@ -35,17 +36,19 @@ cp .env.example .env
 | `GIT_PROVIDER` | `github` or `gitlab` |
 | `GIT_HOST` | e.g. `https://github.com`, `https://gitlab.company.com` |
 | `GIT_TOKEN` | Personal access token with repo read scope |
-| `OCR_LLM_URL`, `OCR_LLM_TOKEN`, `OCR_LLM_MODEL` | LLM endpoint used by OCR |
-| `OCR_USE_ANTHROPIC`, `OCR_LLM_AUTH_HEADER` | Optional LLM tuning for OCR |
+| `LLM_DEFAULT_PROVIDER` | Initial choice of `anthropic` or `openai` |
+| `LLM_ANTHROPIC_API_KEY`, `LLM_ANTHROPIC_MODEL` | Enable Anthropic with a key and one model ID |
+| `LLM_OPENAI_API_KEY`, `LLM_OPENAI_MODEL` | Enable OpenAI with a key and one model ID |
+| `LLM_ANTHROPIC_URL`, `LLM_OPENAI_URL` | Optional overrides for the full Messages or Chat Completions endpoint |
 | `GIT_TIMEOUT_MINUTES`, `OCR_TIMEOUT_MINUTES` | Optional time limits per git command (default 15) and per OCR run (default 60) |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Default admin user (seeded/synced on startup) |
 | `SLACK_ENABLED` | Optional: `true` to send Slack notifications when reviews finish |
 | `SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID` | Slack bot token (`chat:write` scope) and target channel |
 | `SLACK_NOTIFY_ON_SUCCESS`, `SLACK_NOTIFY_ON_FAILURE`, `SLACK_NOTIFY_ON_CANCELLED` | Per-status notification toggles |
 
-Never commit `.env` — it is git-ignored. All Git and LLM tokens live only in
-environment variables and are never stored in the database. The OCR process receives only
-`OCR_*`, `ANTHROPIC_*` and `OTEL_*` variables plus basic system and proxy settings.
+Keep `.env` out of Git. The worker passes only the selected provider's credentials
+to OCR, using a fresh home directory for each invocation. The database stores
+the provider ID and model. Redis receives the review ID.
 
 3. Build and start:
 
@@ -54,6 +57,31 @@ docker compose up -d --build
 ```
 
 4. Open http://localhost:8080 and sign in with `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
+
+### Review providers
+
+Set a key and one model per provider in `.env`. Use a model available to your
+account. The URLs in `.env.example` are the defaults. Leave a key blank to
+disable that provider. Apply changes with `npm run docker:rebuild`.
+
+On **New Review**, choose a provider such as **OpenAI (gpt-5.4)**. You can
+change it after previewing the diff. Creating a review saves the provider for
+your account across sessions and devices. If your choice is unavailable, the
+form uses `LLM_DEFAULT_PROVIDER` or the first available provider (Anthropic,
+then OpenAI). With neither configured you can still view history and preview diffs.
+
+Each job keeps its original provider and model across retries. The worker uses
+the current API key and endpoint for that provider. Disabling a provider causes
+its queued jobs to fail without sending code to the other provider.
+
+**Upgrading from 0.4.0** — the old `OCR_LLM_TOKEN`, `OCR_LLM_MODEL`,
+`OCR_LLM_URL`, `OCR_USE_ANTHROPIC` and `OCR_LLM_AUTH_HEADER` still work together.
+To keep a legacy Anthropic setup, just add `LLM_OPENAI_API_KEY` and
+`LLM_OPENAI_MODEL`. To migrate fully, move the existing token, model and URL
+to the matching `LLM_ANTHROPIC_*` or `LLM_OPENAI_*` variables and remove those
+five legacy settings. Any nonempty key, model or URL in the new format replaces
+the entire legacy block for that provider. The portal sets the protocol and
+authentication header automatically.
 
 ## How it works
 
@@ -99,13 +127,14 @@ or [GitLab MR ref](https://docs.gitlab.com/user/project/merge_requests/merge_req
 It checks out the saved head in detached mode. If a pinned commit is unavailable
 after a force push, the job fails and you can launch a new review.
 
-### Delivery and upgrades from 0.3.0
+### Delivery and database upgrades
 
 Run one portal instance per repository cache. Git operations on the same
 repository are serialized inside the process. The Docker image pins OCR 1.3.1
 and disables automatic CLI updates.
 
-Migrations 005 and 006 run at startup. Completed jobs keep their original history.
+Migrations run at startup. Migration 007 leaves provider and model unknown for
+past reviews. Older queued jobs pin the system default on their first run.
 Jobs queued without SHAs resolve and save them on the first checkout. A running
 job that already has a saved result is finalized during the upgrade.
 
@@ -124,6 +153,7 @@ committing the result, recovery may still incur another model call.
 | POST | `/api/auth/login` | Sign in |
 | POST | `/api/auth/logout` | Sign out |
 | GET | `/api/auth/me` | Current user |
+| GET | `/api/llm-providers` | Available providers and models, system default and the user's effective selection |
 | GET | `/api/repositories` | List repositories from the Git provider |
 | GET | `/api/repositories/:id/branches` | List branches |
 | GET | `/api/repositories/:id/pull-requests` | List open PRs / MRs |
@@ -134,7 +164,7 @@ committing the result, recovery may still incur another model call.
 | POST | `/api/reviews/:id/cancel` | Cancel a pending/running review (owner or admin) |
 | GET | `/api/admin/users` | List users (admin) |
 | GET | `/api/admin/repositories` | List known repositories (admin) |
-| GET | `/api/admin/settings` | Provider settings, tokens masked (admin) |
+| GET | `/api/admin/settings` | Provider settings and key availability (admin) |
 
 ### Launch contract
 
@@ -147,6 +177,8 @@ selection to the launch endpoint after confirmation, for example
   "repositoryId": "org/app",
   "mode": "pr",
   "prNumber": 42,
+  "llmProvider": "openai",
+  "expectedLlmModel": "gpt-5.4",
   "baseMergedConfirmed": true,
   "previewBaseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "previewHeadSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -155,6 +187,9 @@ selection to the launch endpoint after confirmation, for example
 ```
 
 Use the preview response's `baseSha` and `headSha` and a fresh UUID per launch.
+Choose `llmProvider` from the catalog. Omitting it uses `selectedProvider`.
+The optional `expectedLlmModel` checks the displayed model against the
+server configuration. A change returns HTTP 409 with `LLM_PROVIDER_CHANGED`.
 Retry the same request with that UUID to get the existing job (HTTP 200).
 A new job returns 201. Changed commits or conflicting reuse of the UUID return
 409. Existing API clients may omit the SHA pair and UUID. In that case the
@@ -170,6 +205,7 @@ DATABASE_URL=postgresql://user:pass@localhost:5432/ocr_portal \
 QUEUE_URL=redis://localhost:6379/0 \
 REPOS_CACHE_DIR=./data/repos REVIEWS_DIR=./data/reviews LOGS_DIR=./data/logs \
 GIT_PROVIDER=github GIT_HOST=https://github.com GIT_TOKEN=... \
+LLM_OPENAI_API_KEY=... LLM_OPENAI_MODEL=gpt-5.4 \
 ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD=secret \
 npm run dev
 ```
@@ -207,6 +243,7 @@ src/
   providers/           GitHub / GitLab API clients
   services/
     repoCache.js       repository cache in /data/repos
+    llmProviders.js    provider catalog, preferences and worker configuration
     ocrRunner.js       isolated OCR CLI execution
     reviewService.js   review job persistence and logs
     slackNotifier.js   optional Slack notifications

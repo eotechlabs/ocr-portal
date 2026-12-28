@@ -9,10 +9,20 @@ const { test } = require('node:test');
 process.env.DATABASE_URL = 'postgresql://unused';
 const config = require('../src/config');
 const ocr = require('../src/services/ocrRunner');
+const RepoCache = require('../src/services/repoCache');
+const { getVersions } = require('../src/services/versionInfo');
 const { buildSuggestions } = require('../src/services/suggestionDiff');
 
 const baseSha = 'a'.repeat(40);
 const headSha = 'b'.repeat(40);
+const anthropic = {
+  id: 'anthropic', model: 'claude-test', apiKey: 'test-anthropic-key',
+  url: 'https://anthropic.example.invalid/v1/messages'
+};
+const openai = {
+  id: 'openai', model: 'gpt-test', apiKey: 'test-openai-key',
+  url: 'https://openai.example.invalid/v1/chat/completions', authHeader: 'ignored'
+};
 
 function fakeOcr(t, script, timeoutMs = 5000) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-cli-'));
@@ -26,55 +36,155 @@ function fakeOcr(t, script, timeoutMs = 5000) {
   // Only the stub and this Node executable can be found on PATH.
   fs.symlinkSync(process.execPath, path.join(cwd, 'node'));
   fs.writeFileSync(path.join(cwd, 'ocr'), '#!/usr/bin/env node\n' + script, { mode: 0o755 });
+  const home = path.join(cwd, 'portal-home');
+  fs.mkdirSync(path.join(home, '.opencodereview'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.opencodereview', 'config.json'), '{"model":"wrong"}');
   process.env = {
-    PATH: cwd, OCR_LLM_TOKEN: 'test-llm', GIT_TOKEN: 'test-git',
+    PATH: cwd, HOME: home, TMPDIR: cwd, HTTPS_PROXY: 'http://proxy.invalid',
+    OCR_LLM_TOKEN: 'legacy', OCR_LLM_MODEL: 'legacy', OCR_LLM_URL: 'legacy',
+    OCR_LLM_AUTH_HEADER: 'legacy', OCR_LLM_EXTRA: 'legacy', OCR_USE_ANTHROPIC: 'legacy',
+    OCR_OPENAI_API_KEY: 'legacy', OCR_ANTHROPIC_API_KEY: 'legacy',
+    LLM_DEFAULT: 'legacy', LLM_OPENAI_API_KEY: openai.apiKey, LLM_ANTHROPIC_API_KEY: anthropic.apiKey,
+    ANTHROPIC_API_KEY: 'legacy', ANTHROPIC_BASE_URL: 'legacy', OPENAI_API_KEY: 'legacy',
+    OCR_LOG_LEVEL: 'warn', OTEL_SERVICE_NAME: 'ocr', GIT_TOKEN: 'test-git',
     DATABASE_URL: 'postgresql://unused', SLACK_BOT_TOKEN: 'test-slack',
     APP_SECRET: 'test-secret', ADMIN_PASSWORD: 'test-password'
   };
   config.timeouts.ocrMs = timeoutMs;
-  return { cwd, baseSha, headSha };
+  return { cwd, baseSha, headSha, llm: anthropic };
 }
 
-test('OCR gets pinned SHAs, runs inside the checkout and receives only its own credentials', async (t) => {
+test('concurrent OCR runs use the selected provider and a fresh home per invocation', async (t) => {
   const options = fakeOcr(t, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const env = process.env;
+    const settings = path.join(env.HOME, '.opencodereview', 'config.json');
+    if (fs.existsSync(settings)) throw new Error('inherited configuration');
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    fs.writeFileSync(settings, '{}');
     console.log(JSON.stringify({
-      args: process.argv.slice(2), cwd: process.cwd(),
-      token: process.env.OCR_LLM_TOKEN, keys: Object.keys(process.env)
+      args: process.argv.slice(2), cwd: process.cwd(), env,
+      correctKey: env.OCR_LLM_TOKEN === (env.OCR_USE_ANTHROPIC === 'true'
+        ? 'test-anthropic-key' : 'test-openai-key')
     }));
     console.error('progress');
   `);
+  const providers = [anthropic, openai, { ...anthropic, authHeader: 'authorization' }];
+  const results = await Promise.all(providers.map(llm => ocr.run({ ...options, llm })));
+  const homes = new Set();
+  for (const [index, result] of results.entries()) {
+    const llm = providers[index];
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.equal(result.stderr.trim(), 'progress');
+    assert.doesNotMatch(result.stdout, /legacy|test-anthropic-key|test-openai-key/);
+    const { args, cwd, env, correctKey } = JSON.parse(result.stdout);
+    assert.deepEqual(args, ['review', '--from', baseSha, '--to', headSha, '--format', 'json']);
+    assert.equal(cwd, fs.realpathSync(options.cwd));
+    assert.ok(correctKey);
+    assert.equal(env.OCR_LLM_TOKEN, '[REDACTED]');
+    assert.equal(env.OCR_LLM_URL, llm.url);
+    assert.equal(env.OCR_LLM_MODEL, llm.model);
+    assert.equal(env.OCR_USE_ANTHROPIC, String(llm.id === 'anthropic'));
+    assert.equal(env.OCR_LLM_AUTH_HEADER, llm.id === 'anthropic' ? llm.authHeader || 'x-api-key' : undefined);
+    assert.equal(env.OCR_LOG_LEVEL, 'warn');
+    assert.equal(env.OTEL_SERVICE_NAME, 'ocr');
+    assert.equal(env.HTTPS_PROXY, 'http://proxy.invalid');
+    for (const key of ['GIT_TOKEN', 'DATABASE_URL', 'SLACK_BOT_TOKEN', 'APP_SECRET', 'ADMIN_PASSWORD']) {
+      assert.ok(!(key in env), key);
+    }
+    homes.add(env.HOME);
+    assert.equal(fs.existsSync(env.HOME), false);
+  }
+  assert.equal(homes.size, providers.length);
+  assert.equal(process.env.OCR_LLM_TOKEN, 'legacy');
+  assert.ok(fs.existsSync(path.join(process.env.HOME, '.opencodereview', 'config.json')));
+});
+
+test('logs and CLI output redact credentials even across stderr chunks', async (t) => {
+  const options = fakeOcr(t, `
+    const key = process.env.OCR_LLM_TOKEN;
+    process.stderr.write('token=' + key.slice(0, 7));
+    setTimeout(() => {
+      console.error(key.slice(7));
+      process.stderr.write('retry ' + key);
+      console.log(JSON.stringify({ message: key + ' and ' + key }));
+      process.exitCode = 1;
+    }, 20);
+  `);
   const logs = [];
   const result = await ocr.run({ ...options, onLog: (message) => logs.push(message) });
-  assert.equal(result.exitCode, 0);
-  assert.equal(result.stderr.trim(), 'progress');
-  assert.ok(logs.includes('[ocr] progress'));
-  assert.doesNotMatch(logs.join('\n'), /test-llm/);
-  const { args, cwd, token, keys } = JSON.parse(result.stdout);
-  assert.deepEqual(args, ['review', '--from', baseSha, '--to', headSha, '--format', 'json']);
-  assert.equal(cwd, fs.realpathSync(options.cwd));
-  assert.equal(token, 'test-llm');
-  for (const key of ['GIT_TOKEN', 'DATABASE_URL', 'SLACK_BOT_TOKEN', 'APP_SECRET', 'ADMIN_PASSWORD']) {
-    assert.ok(!keys.includes(key), key);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.stderr, 'token=[REDACTED]\nretry [REDACTED]');
+  assert.equal(JSON.parse(result.stdout).message, '[REDACTED] and [REDACTED]');
+  assert.ok(logs.includes('[ocr] token=[REDACTED]'));
+  assert.ok(logs.includes('[ocr] retry [REDACTED]'));
+  assert.doesNotMatch(logs.join('\n'), /test-an|thropic-key/);
+});
+
+test('version lookup and Git inherit no model configuration or portal credentials', async (t) => {
+  const { cwd } = fakeOcr(t, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const version = process.argv[2] === '--version';
+    fs.writeFileSync(path.join(process.env.PATH, version ? 'version.json' : 'git.json'),
+      JSON.stringify(process.env));
+    if (version) console.log('ocr v1.2.3');
+  `);
+  fs.symlinkSync(path.join(cwd, 'ocr'), path.join(cwd, 'git'));
+  const oldCacheDir = config.reposCacheDir;
+  config.reposCacheDir = path.join(cwd, 'cache');
+  t.after(() => { config.reposCacheDir = oldCacheDir; });
+  const cache = new RepoCache({
+    name: 'github', cloneUrl: () => 'https://git.example.invalid/org/app',
+    gitCredentials: () => ({ username: 'test', password: 'test-git' })
+  });
+  await cache.ensure('org/app');
+  assert.equal((await getVersions()).ocr, 'v1.2.3');
+  for (const file of ['git.json', 'version.json']) {
+    const env = JSON.parse(fs.readFileSync(path.join(cwd, file), 'utf8'));
+    assert.equal(env.HTTPS_PROXY, 'http://proxy.invalid');
+    assert.doesNotMatch(Object.keys(env).join(' '),
+      /LLM_|ANTHROPIC|OPENAI_|GIT_TOKEN|DATABASE_URL|SLACK_|APP_SECRET|ADMIN_PASSWORD/);
+    if (file === 'version.json') {
+      assert.equal(fs.existsSync(env.HOME), false);
+      assert.equal(env.GIT_CONFIG_VALUE_0, undefined);
+    } else {
+      assert.match(env.GIT_CONFIG_VALUE_0, /^Authorization: Basic /);
+    }
   }
+});
+
+test('missing provider settings never fall back to inherited credentials, spawn failures clean up', async (t) => {
+  const options = fakeOcr(t, 'process.exit(1);');
+  await assert.rejects(ocr.run({ ...options, llm: undefined }), /model configuration/);
+  await assert.rejects(ocr.run({ ...options, llm: { ...openai, apiKey: '' } }), /model configuration/);
+  process.env.PATH = path.join(options.cwd, 'missing');
+  await assert.rejects(ocr.run(options), /Failed to start OCR CLI/);
+  assert.ok(!fs.readdirSync(options.cwd).some(name => name.startsWith('ocr-home-')));
 });
 
 const slowOcr = "console.error('ready'); setTimeout(() => {}, 4000);";
 
 test('OCR timeout stops the process and sets timedOut', async (t) => {
-  const result = await ocr.run(fakeOcr(t, slowOcr, 200));
+  const options = fakeOcr(t, slowOcr, 200);
+  const result = await ocr.run(options);
   assert.equal(result.timedOut, true);
   assert.equal(result.signal, 'SIGTERM');
+  assert.ok(!fs.readdirSync(options.cwd).some(name => name.startsWith('ocr-home-')));
 });
 
 test('cancelling a running OCR process is distinct from a timeout', async (t) => {
   const controller = new AbortController();
+  const options = fakeOcr(t, slowOcr);
   const result = await ocr.run({
-    ...fakeOcr(t, slowOcr),
+    ...options,
     signal: controller.signal,
     onLog: (line) => { if (line === '[ocr] ready') controller.abort(); }
   });
   assert.equal(result.timedOut, false);
   assert.equal(result.signal, 'SIGTERM');
+  assert.ok(!fs.readdirSync(options.cwd).some(name => name.startsWith('ocr-home-')));
 });
 
 test('OCR suggestions preserve finding indexes and line ranges in mixed output', () => {

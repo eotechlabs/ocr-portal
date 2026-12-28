@@ -5,6 +5,7 @@ const bcrypt = require('bcryptjs');
 const pool = require('../db');
 const config = require('../config');
 const { requireAdmin } = require('../auth');
+const { llmProviders } = require('../services/llmProviders');
 
 const router = express.Router();
 router.use(requireAdmin);
@@ -148,9 +149,7 @@ router.get('/settings', (req, res) => {
     gitProvider: config.git.provider,
     gitHost: config.git.host,
     gitTokenConfigured: Boolean(config.git.token),
-    llmModel: process.env.OCR_LLM_MODEL || null,
-    llmUrl: process.env.OCR_LLM_URL || null,
-    llmTokenConfigured: Boolean(process.env.OCR_LLM_TOKEN)
+    ...llmProviders().adminSettings()
   });
 });
 

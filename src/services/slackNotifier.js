@@ -1,6 +1,7 @@
 'use strict';
 
 const config = require('../config');
+const { providerName } = require('./llmProviders');
 
 const STATUS_PRESENTATION = {
   completed: { emoji: ':white_check_mark:', label: 'completed' },
@@ -62,6 +63,9 @@ class SlackNotifier {
       `*Diff:* ${diff}`,
       `*Started by:* ${job.user_email}`
     ];
+    if (job.llm_provider && job.llm_model) {
+      lines.push(`*LLM:* ${providerName(job.llm_provider) || job.llm_provider} (${job.llm_model})`);
+    }
     if (job.duration_seconds != null) lines.push(`*Duration:* ${job.duration_seconds}s`);
     if (summary) lines.push(`*Summary:* ${summary}`);
     if (error) lines.push(`*Error:* ${error}`);

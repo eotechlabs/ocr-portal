@@ -5,6 +5,7 @@ const path = require('path');
 const { stripVTControlCharacters } = require('util');
 const config = require('../config');
 const { isCommitSha } = require('../providers/validate');
+const { gitEnv } = require('./ocrEnv');
 const { runProcess } = require('./processRunner');
 
 const PREVIEW_BYTES = 256 * 1024;
@@ -55,7 +56,7 @@ function authEnv({ username, password }) {
 async function git(args, { cwd, signal, credentials, allowMissing = false } = {}) {
   const { exitCode, stdout, stderr, stdoutTruncated, timedOut } = await runProcess('git', args, {
     cwd,
-    env: { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', ...(credentials && authEnv(credentials)) },
+    env: { ...gitEnv(), LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', ...(credentials && authEnv(credentials)) },
     maxOutputBytes: PREVIEW_BYTES,
     timeoutMs: config.timeouts.gitMs,
     signal

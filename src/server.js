@@ -8,7 +8,8 @@ const cookieParser = require('cookie-parser');
 const config = require('./config');
 const { runMigrations } = require('./migrate');
 const { seedAdmin } = require('./seed');
-const { router: authRouter, loadSession } = require('./auth');
+const { router: authRouter, loadSession, requireAuth } = require('./auth');
+const { llmProviders } = require('./services/llmProviders');
 const repositoriesRouter = require('./routes/repositories');
 const reviewsRouter = require('./routes/reviews');
 const adminRouter = require('./routes/admin');
@@ -40,6 +41,10 @@ async function main() {
   app.get('/health', (req, res) => res.json({ ok: true }));
 
   app.use('/api/auth', authRouter);
+  app.get('/api/llm-providers', requireAuth, (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json(llmProviders().catalog(req.user.preferred_llm_provider));
+  });
   app.use('/api/repositories', repositoriesRouter);
   app.use('/api/reviews', reviewsRouter);
   app.use('/api/admin', adminRouter);

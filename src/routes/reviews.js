@@ -6,6 +6,7 @@ const RepoCache = require('../services/repoCache');
 const { isCommitSha, badRequest, assertPrNumber, encodeBranch } = require('../providers/validate');
 const { requireAuth, requireNonViewer } = require('../auth');
 const reviews = require('../services/reviewService');
+const { llmProviders, providerName } = require('../services/llmProviders');
 const { REVIEWS_PAGE_SIZE } = require('../constants');
 const { requestDispatch } = require('../queue/queue');
 const activeJobs = require('../queue/activeJobs');
@@ -78,6 +79,8 @@ function replay(res, job, body) {
     : job.base_branch === body.baseBranch && job.feature_branch === body.featureBranch;
   if (!sameTarget || job.mode !== body.mode ||
       job.repository_external_id !== String(body.repositoryId) ||
+      (body.llmProvider !== undefined && job.llm_provider !== body.llmProvider) ||
+      (body.expectedLlmModel !== undefined && job.llm_model !== body.expectedLlmModel) ||
       (body.previewBaseSha && (job.base_sha !== body.previewBaseSha || job.head_sha !== body.previewHeadSha))) {
     return res.status(409).json({ error: 'This request ID was used for another review.' });
   }
@@ -87,8 +90,15 @@ function replay(res, job, body) {
 router.post('/', requireNonViewer, async (req, res, next) => {
   try {
     const body = req.body || {};
-    const { requestId, previewBaseSha, previewHeadSha } = body;
+    const { requestId, previewBaseSha, previewHeadSha, llmProvider, expectedLlmModel } = body;
     validateSelection(body);
+    if (llmProvider !== undefined && !providerName(llmProvider)) throw badRequest('Unknown LLM provider');
+    if (expectedLlmModel !== undefined && (typeof expectedLlmModel !== 'string' || !expectedLlmModel)) {
+      throw badRequest('Invalid expected model');
+    }
+    if (['llmModel', 'llmUrl', 'llmApiKey', 'llmToken', 'llmAuthHeader'].some(k => k in body)) {
+      throw badRequest('Only the server can set LLM configuration');
+    }
     if (body.baseMergedConfirmed !== true) {
       throw badRequest('You must confirm that the base branch is already merged into the feature branch');
     }
@@ -103,6 +113,16 @@ router.post('/', requireNonViewer, async (req, res, next) => {
       if (existing) return replay(res, existing, body);
     }
 
+    const { providers, selectedProvider } = llmProviders().catalog(req.user.preferred_llm_provider);
+    const llm = providers.find(p => p.id === (llmProvider ?? selectedProvider));
+    if (expectedLlmModel !== undefined && llm?.model !== expectedLlmModel) {
+      return res.status(409).json({
+        code: 'LLM_PROVIDER_CHANGED', error: 'The provider configuration changed. Confirm your selection again.'
+      });
+    }
+    if (!providers.length) return res.status(503).json({ error: 'No LLM provider is configured.' });
+    if (!llm) throw badRequest('The selected LLM provider is not configured');
+
     const selection = await resolveSelection(body);
     const { id, name, baseBranch, featureBranch, baseSha, headSha } = selection;
     if (previewed && (baseSha !== previewBaseSha || headSha !== previewHeadSha)) {
@@ -112,6 +132,7 @@ router.post('/', requireNonViewer, async (req, res, next) => {
     const job = await reviews.createJob({
       ...selection,
       repositoryId: repo.id, userId: req.user.id, requestId,
+      llmProvider: llm.id, llmModel: llm.model,
       log: `User ${req.user.email} created review job and confirmed that ` +
         `base branch "${baseBranch}" is already merged into feature branch "${featureBranch}". ` +
         `Pinned commits: ${baseSha} -> ${headSha}`

@@ -7,6 +7,7 @@ const { QUEUE_NAME, createConnection, startDispatcher } = require('./queue');
 const { provider } = require('../providers');
 const RepoCache = require('../services/repoCache');
 const ocrRunner = require('../services/ocrRunner');
+const { llmProviders } = require('../services/llmProviders');
 const activeJobs = require('./activeJobs');
 const reviews = require('../services/reviewService');
 const slackNotifier = require('../services/slackNotifier');
@@ -105,11 +106,14 @@ async function runReview(job, signal) {
   let error = null;
   try {
     if (attempt > MAX_ATTEMPTS) throw new Error('Review interrupted three times. Please launch a new review.');
+    const llm = llmProviders().forJob(job);
+    if (job.llm_provider == null && !(await reviews.pinLegacyLlm(id, attempt, llm.id, llm.model))) return;
+    await log(`LLM provider: ${llm.name} (${llm.model})`);
     const { cwd, baseSha, headSha } = await repoCache.prepareReview(job, { log, signal });
     if (job.base_sha == null && !(await reviews.pinLegacyJob(id, attempt, baseSha, headSha))) return;
 
     const { exitCode, stdout, stderr, timedOut } = await ocrRunner.run({
-      cwd, baseSha, headSha, signal, onLog: log
+      cwd, baseSha, headSha, llm, signal, onLog: log
     });
     if (signal.aborted) return;
 

@@ -5,7 +5,7 @@ const { REVIEWS_PAGE_SIZE } = require('../constants');
 
 const JOB_LIST_SELECT = `
   SELECT j.id, j.mode, j.base_branch, j.feature_branch, j.pr_number, j.pr_title,
-         j.base_sha, j.head_sha, j.source_repository,
+         j.base_sha, j.head_sha, j.source_repository, j.llm_provider, j.llm_model,
          j.status, j.created_at, j.started_at, j.finished_at, j.duration_seconds,
          r.name AS repository_name, u.email AS user_email,
          res.total_tokens
@@ -40,18 +40,26 @@ async function upsertRepository(provider, externalId, name) {
 
 async function createJob({
   repositoryId, userId, mode, baseBranch, featureBranch, prNumber, prTitle,
-  baseSha, headSha, sourceRepository, requestId, log
+  baseSha, headSha, sourceRepository, requestId, log, llmProvider, llmModel
 }) {
+  // Only a new launch changes the user's preference, in the same transaction.
   const { rows } = await pool.query(
-    `INSERT INTO review_jobs
-       (repository_id, user_id, mode, base_branch, feature_branch, pr_number, pr_title,
-        base_sha, head_sha, source_repository, request_id, logs)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-     ON CONFLICT (user_id, request_id) DO NOTHING
-     RETURNING *`,
+    `WITH created AS (
+       INSERT INTO review_jobs
+         (repository_id, user_id, mode, base_branch, feature_branch, pr_number, pr_title,
+          base_sha, head_sha, source_repository, request_id, logs, llm_provider, llm_model)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+       ON CONFLICT (user_id, request_id) DO NOTHING
+       RETURNING *
+     ), preference AS (
+       UPDATE users u SET preferred_llm_provider = c.llm_provider
+         FROM created c WHERE u.id = c.user_id
+     )
+     SELECT * FROM created`,
     [
       repositoryId, userId, mode, baseBranch, featureBranch, prNumber || null, prTitle || null,
-      baseSha, headSha, sourceRepository, requestId, `[${new Date().toISOString()}] ${log}\n`
+      baseSha, headSha, sourceRepository, requestId, `[${new Date().toISOString()}] ${log}\n`,
+      llmProvider, llmModel
     ]
   );
   return rows[0];
@@ -160,6 +168,16 @@ async function pinLegacyJob(jobId, attempt, baseSha, headSha) {
   return rowCount === 1;
 }
 
+async function pinLegacyLlm(jobId, attempt, provider, model) {
+  const { rowCount } = await pool.query(
+    `UPDATE review_jobs SET llm_provider = $3, llm_model = $4
+      WHERE id = $1 AND attempt = $2 AND status = 'running'
+        AND llm_provider IS NULL AND llm_model IS NULL`,
+    [jobId, attempt, provider, model]
+  );
+  return rowCount === 1;
+}
+
 const FINISHED = `finished_at = now(), lease_until = NULL,
   duration_seconds = round(extract(epoch FROM now() - started_at))`;
 
@@ -214,6 +232,7 @@ module.exports = {
   claimJob,
   renewLease,
   pinLegacyJob,
+  pinLegacyLlm,
   cancelJob,
   finishJob
 };
