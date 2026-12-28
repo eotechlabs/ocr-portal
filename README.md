@@ -205,7 +205,7 @@ server pins the current selection on creation and each POST creates a job.
 
 ## Local development
 
-Requires Node.js >= 20, PostgreSQL and Redis.
+Requires Node.js >= 20, Git >= 2.41.0, PostgreSQL and Redis.
 
 ```bash
 npm install
